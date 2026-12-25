@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/voocel/ainovel-cli/assets"
 	"github.com/voocel/ainovel-cli/internal/bootstrap"
 	"github.com/voocel/ainovel-cli/internal/entry/headless"
+	"github.com/voocel/ainovel-cli/internal/entry/startup"
 	"github.com/voocel/ainovel-cli/internal/entry/tui"
 	"github.com/voocel/ainovel-cli/internal/entry/web"
 	"github.com/voocel/ainovel-cli/internal/eval"
@@ -51,14 +53,14 @@ func main() {
 
 	// Chế độ Web tự có hướng dẫn lần đầu trong trình duyệt, không đi qua setup wizard trên terminal.
 	if opts.Web {
-		if err := web.RunWeb(opts.ConfigPath, versionInfo().Version, web.Options{Port: opts.Port, Open: true, OutputDir: opts.OutputDir}); err != nil {
+		if err := web.RunWeb(versionInfo().Version, web.Options{Port: opts.Port, Open: true, OutputDir: opts.OutputDir}); err != nil {
 			die("lỗi: %v", err)
 		}
 		return
 	}
 
 	// Hướng dẫn lần đầu
-	if bootstrap.NeedsSetup(opts.ConfigPath) {
+	if bootstrap.NeedsSetup() {
 		if opts.Headless {
 			die("lỗi: chế độ headless không hỗ trợ hướng dẫn lần đầu, hãy chạy TUI một lần để hoàn tất cấu hình")
 		}
@@ -72,7 +74,7 @@ func main() {
 	}
 
 	// Tải cấu hình
-	cfg, err := bootstrap.LoadConfig(opts.ConfigPath)
+	cfg, err := bootstrap.LoadConfig()
 	if err != nil {
 		die("config: %v", err)
 	}
@@ -115,7 +117,10 @@ func runWithConfig(cfg bootstrap.Config, opts cliOptions, args []string) {
 		die("lỗi: không còn hỗ trợ truyền yêu cầu tiểu thuyết trực tiếp qua command line, hãy khởi động rồi nhập vào ô nhập liệu TUI")
 	}
 
-	bundle := assets.Load(cfg.Style)
+	// FillDefaults phải chạy trước khi nạp tài sản: OutputDir là trường runtime, giá trị mặc định được chuẩn hóa tại đây —
+	// nếu không, với cấu hình mặc định, phần ghi đè văn phong cấp sách ở <thư mục sách>/style/ sẽ không bao giờ được nạp.
+	cfg.FillDefaults()
+	bundle := assets.Load(cfg.Style, assets.DefaultLoadOptions(cfg.OutputDir))
 	if opts.Headless {
 		prompt, err := loadPrompt(opts)
 		if err != nil {
@@ -129,13 +134,12 @@ func runWithConfig(cfg bootstrap.Config, opts cliOptions, args []string) {
 	if opts.Prompt != "" || opts.PromptFile != "" {
 		die("lỗi: --prompt/--prompt-file chỉ dùng được trong chế độ --headless")
 	}
-	if err := tui.Run(cfg, bundle, versionInfo().Version); err != nil {
+	if err := tui.Run(cfg, bundle, versionInfo()); err != nil {
 		die("lỗi: %v", err)
 	}
 }
 
 type cliOptions struct {
-	ConfigPath    string
 	OutputDir     string
 	Headless      bool
 	Web           bool
@@ -175,12 +179,6 @@ func parseCLIOptions(argv []string) (cliOptions, []string, error) {
 			if i+1 < len(argv) {
 				return opts, nil, fmt.Errorf("update chỉ nhận một tham số phiên bản tùy chọn")
 			}
-		case "--config":
-			if i+1 >= len(argv) {
-				return opts, nil, fmt.Errorf("--config thiếu giá trị")
-			}
-			opts.ConfigPath = argv[i+1]
-			i++
 		case "--output":
 			if i+1 >= len(argv) {
 				return opts, nil, fmt.Errorf("--output thiếu giá trị")
@@ -226,10 +224,10 @@ func parseCLIOptions(argv []string) (cliOptions, []string, error) {
 	if opts.Port != 0 && !opts.Web {
 		return opts, nil, fmt.Errorf("--port chỉ dùng được kết hợp với --web")
 	}
-	if opts.Version && (opts.Update || opts.ConfigPath != "" || opts.Headless || opts.Web || opts.Prompt != "" || opts.PromptFile != "" || len(args) > 0) {
+	if opts.Version && (opts.Update || opts.Headless || opts.Web || opts.Prompt != "" || opts.PromptFile != "" || len(args) > 0) {
 		return opts, nil, fmt.Errorf("version không thể dùng cùng với tham số khởi động khác")
 	}
-	if opts.Update && (opts.ConfigPath != "" || opts.Headless || opts.Web || opts.Prompt != "" || opts.PromptFile != "" || len(args) > 0) {
+	if opts.Update && (opts.Headless || opts.Web || opts.Prompt != "" || opts.PromptFile != "" || len(args) > 0) {
 		return opts, nil, fmt.Errorf("update không thể dùng cùng với tham số khởi động khác")
 	}
 	return opts, args, nil
@@ -246,7 +244,7 @@ func versionInfo() buildversion.Info {
 func runSelfUpdate(target string) error {
 	info := versionInfo()
 	result, err := buildversion.Update(context.Background(), buildversion.UpdateOptions{
-		Repo:           "voocel/ainovel-cli",
+		Repo:           buildversion.DefaultRepo,
 		BinaryName:     "ainovel-cli",
 		TargetVersion:  target,
 		CurrentVersion: info.Version,
@@ -264,19 +262,20 @@ func runSelfUpdate(target string) error {
 }
 
 func loadPrompt(opts cliOptions) (string, error) {
+	return loadPromptFrom(opts, os.Stdin)
+}
+
+func loadPromptFrom(opts cliOptions, stdin io.Reader) (string, error) {
 	if opts.PromptFile == "" {
 		return strings.TrimSpace(opts.Prompt), nil
 	}
 
-	var data []byte
-	var err error
 	if opts.PromptFile == "-" {
-		data, err = os.ReadFile("/dev/stdin")
-	} else {
-		data, err = os.ReadFile(opts.PromptFile)
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			return "", fmt.Errorf("đọc prompt thất bại: %w", err)
+		}
+		return strings.TrimSpace(string(data)), nil
 	}
-	if err != nil {
-		return "", fmt.Errorf("đọc prompt thất bại: %w", err)
-	}
-	return strings.TrimSpace(string(data)), nil
+	return startup.LoadPromptFile(opts.PromptFile)
 }

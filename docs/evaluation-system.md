@@ -53,7 +53,7 @@ LLM Judge từng chương trông chương nào cũng "bình thường", nhưng n
 - Mẫu câu trung bình/chương của variant vs baseline (`patterns[].per_chapter`)
 - Tỷ lệ câu ngắn cuối chương (`ending.short_ratio` tiệm cận 1 là bệnh)
 - Số câu lặp từng chữ chéo chương (`repeated_sentences`)
-- Định dạng tiêu đề lẫn lộn (`title_formats`)
+- Định dạng tiêu đề lẫn lộn (`title_formats`): cả runtime lẫn đánh giá offline đều thống kê theo dòng không rỗng đầu tiên trong bản chốt của các chương đã hoàn thành, giữ nguyên Markdown và số chương; chỉ khi không có dòng đầu dùng được mới lùi về tiêu đề trong tóm tắt, không dùng đại cương kế hoạch. Việc nhận diện số chương tương thích với dạng “Chương N” do hệ thống sinh và cách viết không có dấu cách.
 - Tỷ lệ từ chỉ thời gian mở đầu (`opening_time_rate`)
 
 Đây là các chỉ số không tốn LLM, xác định, và đánh trúng vào nút thắt chất lượng. **LLM Judge là bổ sung, stylestat delta là luồng chính.**
@@ -82,7 +82,7 @@ Không mock thành công, không nuốt lỗi, không dùng template giả vờ 
 
 ### 2.7 Mỗi lần chỉ xác thực một biến số
 
-Ràng buộc cứng của A/B: cùng yêu cầu, cùng cấu hình, cùng mô hình/provider, cùng phong cách, thư mục đầu ra cách ly. Baseline = prompt chính thức hiện tại, Variant = chỉ thay thế tệp prompt cần xác thực lần này. Một thí nghiệm không được đồng thời sửa Writer/Architect/Editor/Coordinator.
+Ràng buộc cứng của A/B: cùng yêu cầu, cùng cấu hình, cùng mô hình/provider, cùng phong cách, thư mục đầu ra cách ly. Baseline = prompt chính thức hiện tại, Variant = chỉ thay thế tệp prompt cần xác thực lần này. Một thí nghiệm không được đồng thời sửa Writer/Architect/Editor/Arbiter.
 
 ---
 
@@ -114,7 +114,7 @@ Ràng buộc cứng của A/B: cùng yêu cầu, cùng cấu hình, cùng mô h�
 
 Hướng phụ thuộc: `eval → host → agents → tools → store → domain`, tái sử dụng ngang `diag` / `stylestat`. Tầng đánh giá **không phụ thuộc ngược** luồng điều khiển runtime, chỉ đọc Store và bộ đánh giá chỉ đọc.
 
-> **Triển khai hiện tại bao phủ luồng chính xác định**: Không có `--variant` là `mode=single`; truyền `--variant` là `mode=ab`, cùng một case chạy cách ly baseline và variant, và tạo delta. Collectors đã kết nối `diag.Diagnose`, khẳng định hợp đồng case, `stylestat.Compute`, `meta/usage.json`, đếm tool call của session; Graders đã kết nối cổng xác định, diag delta baseline/variant, cost/token/tool call delta, stylestat delta. Runner trực tiếp `host.New` lắp ráp và tự có tính năng dừng theo giới hạn số chương, **không tái sử dụng `headless.Run`** (sau này không có giới hạn số chương, và sẽ đặt handler ask_user tương tác). LLM Judge và Human vẫn là tầng tùy chọn theo sau, không tham gia cổng xác định hiện tại.
+> **Triển khai hiện tại bao phủ luồng chính xác định**: Không có `--variant` là `mode=single`; truyền `--variant` là `mode=ab`, cùng một case chạy cách ly baseline và variant, và tạo delta. Collectors đã kết nối `diag.Diagnose`, khẳng định hợp đồng case, `stylestat.Compute`, `meta/usage.json`, đếm tool call của session; Graders đã kết nối cổng xác định, diag delta baseline/variant, cost/token/tool call delta, stylestat delta. Runner trực tiếp `host.New` lắp ráp và tự có tính năng dừng theo giới hạn số chương, **không tái sử dụng `headless.Run`** vốn không có giới hạn số chương. LLM Judge và Human vẫn là tầng tùy chọn theo sau, không tham gia cổng xác định hiện tại.
 
 ---
 
@@ -130,9 +130,9 @@ Hướng phụ thuộc: `eval → host → agents → tools → store → domain
 
 `prompt_ab.sh` cũ phải chép source biên dịch lại vì prompt được nhúng vào binary (`go:embed`). Nhưng `assets.Bundle.Prompts` là struct thông thường, **runner sửa một trường trong bộ nhớ là có thể làm variant**, hoàn toàn không cần chép source. Đây là sự đơn giản hóa lớn nhất có được khi dùng Go viết harness.
 
-> **Ràng buộc triển khai**: `assets.Load` qua `loadPrompts` thống nhất nối thêm hậu tố `withSimulationGuidance` cho prompt cốt lõi (coordinator/architect/writer/editor), mà `withSimulationGuidance`/`loadPrompts` đều là **không export** — `internal/eval` không thể gọi trực tiếp. Nếu variant chỉ nhét văn bản thô vào `bundle.Prompts.Writer`, thì mất hậu tố hồ sơ mô phỏng mà baseline có, A/B không tương đương.
+> **Ràng buộc triển khai**: `assets.Load` qua `loadPrompts` thống nhất nối thêm hậu tố `WithSimulationGuidance` cho prompt của các Worker (architect/writer/editor). Nếu variant chỉ nhét văn bản thô vào `bundle.Prompts.Writer` thì mất hậu tố hồ sơ mô phỏng mà baseline có, A/B không tương đương.
 >
-> Cách làm đúng là **thêm helper export ghi đè trong gói `assets`** (như `assets.OverridePrompt(b *Bundle, role, raw string)` hoặc export `assets.WithSimulationGuidance(raw, role) string`), nội bộ đi qua cùng cách bao bọc với `Load`; eval gọi nó, không sao chép logic bao bọc. Điều này tuân thủ nguyên tắc "thiếu tính năng thì vào nguồn thêm, không viết bản vá dự phòng ở tầng ứng dụng" của dự án.
+> Cách làm đúng là ghi đè qua `assets.OverridePrompt`, nội bộ đi qua đúng cùng một lớp bao bọc như `Load`; eval không sao chép logic bao bọc.
 
 > Phiên bản tài liệu trước giữ lại `prompt_ab.sh` / `prompt_ab_report.py` và "dần dần trích xuất năng lực". Thiết kế này từ bỏ con đường đó: vấn đề chúng giải quyết (chạy cách ly + tổng hợp chỉ số) là tập con trong Go harness in-process, buộc tái sử dụng ngược lại mang theo keo giao diện ba ngôn ngữ shell/Python/Go. **Go harness là con đường chính duy nhất**; Go harness hiện tại đã bao phủ chạy cách ly baseline/variant, tổng hợp repeat và delta xác định. Script cũ (`scripts/prompt_ab.sh`, `scripts/prompt_ab_report.py`) và hướng dẫn vận hành `docs/prompt-ab.md` đã được xóa cùng với việc triển khai thiết kế này, không còn được giữ lại.
 
@@ -174,7 +174,7 @@ Case là đơn vị nhỏ nhất của đầu vào đánh giá, cũng là một 
 
 - `expect`: Khẳng định hợp đồng cấp case, **chỉ khai báo kỳ vọng liên quan mạnh đến case này mà quy tắc chung của diag không bao phủ** (ví dụ "smoke case này phải tạo ra chính xác chapter:1:commit"). Các điều chung như "không còn pending / phase-flow nhất quán / không có khoảng trống chương" giao cho diag, không khai báo lại trong case.
 - `category`: Tầng đánh giá ∈ `smoke` / `workflow` / `quality` / `longform` / `recovery` / `steering`. Quyết định chạy bộ cổng kiểm soát nào và mặc định có bật stylestat/Judge không.
-- `role`: Vai được kiểm tra ∈ `writer` / `architect` / `editor` / `coordinator`. Trực giao với `category` — tầng quyết định "xác thực đến độ sâu nào", vai quyết định "xác thực subagent nào". Tầng Workflow chọn tập khẳng định theo `role`.
+- `role`: Vai được kiểm tra ∈ `writer` / `architect` / `editor`. Trực giao với `category` — tầng quyết định "xác thực đến độ sâu nào", vai quyết định "xác thực Worker nào". Tầng Workflow chọn tập khẳng định theo `role`.
 - `max_severity`: Mức độ nghiêm trọng cao nhất cho phép của diag Finding. Vượt quá là hard fail.
 - `gate.max_cost_delta_ratio` / `gate.max_tool_call_delta_ratio`: Ngưỡng mức tăng chi phí và lời gọi công cụ của variant so với baseline; mặc định `0.3` khi bỏ qua, `0` tường minh nghĩa là không cho tăng, số âm nghĩa là tắt delta gate đó.
 - `rubric`: Bật bảng điểm LLM Judge phiên bản nào. Thiếu thì không chạy Judge.
@@ -204,9 +204,9 @@ Chi phí: 1 chương × baseline+variant, cấp giây đến phút, không bật
 **Kỷ luật quan trọng: Khẳng định hợp đồng, không khẳng định chuỗi công cụ chính xác.** Kiến trúc đặt cược LLM tự chủ quyết định quy trình (`architecture.md` §2.1), viết cứng thứ tự công cụ sẽ giới thiệu lại "hard-code hành vi LLM" đã bị §10.13 từ chối ở tầng đánh giá. Nên đây chỉ khẳng định **sự kiện tất yếu**:
 
 - Writer: Checkpoint `chapter:N:commit` tồn tại; subagent kết thúc lượt sau commit (không có nội dung đuôi dài theo sau); checkpoint draft trước checkpoint commit. **Không** khẳng định "phải theo thứ tự chính xác novel_context→read_chapter→plan→draft→check→commit".
-- Architect: Outline trong giai đoạn viết chỉ tăng không ghi đè toàn bộ (checkpoint của `expand_arc`/`append_volume`, không có dòng thứ hai `layered_outline` ghi đầy đủ); số chương outline phẳng và layered nhất quán sau khi triển khai.
+- Architect: Outline trong giai đoạn viết chỉ tăng không ghi đè toàn bộ (checkpoint của `expand_next_arc`/`append_volume`, không có dòng thứ hai `layered_outline` ghi đầy đủ); số chương outline phẳng và layered nhất quán sau khi triển khai.
 - Editor: `ReviewEntry.Verdict` hợp lệ (accept/polish/rewrite); rewrite/polish phải tạo ra affected chapters; cuối cung có checkpoint `arc_summary`, cuối tập có checkpoint `volume_summary`.
-- Coordinator: Sau khi nhận `[Host ra lệnh]` lần gọi subagent tiếp theo khớp với agent của lệnh (đọc từ session trace, `repeatedErrors` của diag dự phòng vòng lặp).
+- Engine phân phối: chỉ thị của Route khớp với Worker thực sự chạy (đọc từ session trace, `repeatedErrors` của diag dự phòng vòng lặp); phán quyết ngữ nghĩa thì đối chiếu `meta/decisions.jsonl`.
 
 Những điều này phần lớn có thể trực tiếp bao phủ bởi quy tắc diag + khẳng định checkpoint, một số ít (nội dung đuôi sau commit) cần thêm một kiểm tra trace nhẹ trong collector.
 

@@ -10,21 +10,10 @@ const (
 	RuntimePriorityBackground RuntimeQueuePriority = "background"
 )
 
-// RuntimeQueueKind biểu thị loại mục hàng đợi thời gian chạy.
-type RuntimeQueueKind string
-
-const (
-	RuntimeQueueUIEvent     RuntimeQueueKind = "ui_event"
-	RuntimeQueueStreamDelta RuntimeQueueKind = "stream_delta"
-	RuntimeQueueStreamClear RuntimeQueueKind = "stream_clear"
-	RuntimeQueueControl     RuntimeQueueKind = "control"
-)
-
 // RuntimeQueueItem là bản ghi có thể lưu trữ của hàng đợi thời gian chạy thống nhất.
 type RuntimeQueueItem struct {
 	Seq      int64                `json:"seq"`
 	Time     time.Time            `json:"time"`
-	Kind     RuntimeQueueKind     `json:"kind"`
 	Priority RuntimeQueuePriority `json:"priority"`
 	TaskID   string               `json:"task_id,omitempty"`
 	Agent    string               `json:"agent,omitempty"`

@@ -2,6 +2,7 @@ package ctxpack
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/voocel/agentcore"
@@ -25,6 +26,9 @@ Trước tiên suy nghĩ ngắn gọn trong <analysis>...</analysis>, sau đó x
 const WriterSummaryPrompt = `Các tin nhắn trên là cuộc hội thoại viết cần tóm tắt. Hãy tạo một checkpoint có cấu trúc để LLM khác có thể tiếp tục sáng tác.
 
 Sử dụng **định dạng chính xác** sau:
+
+## Nhiệm vụ hiện tại
+[Nhiệm vụ được giao lần này, giữ nguyên văn]
 
 ## Tiến độ hiện tại
 [Đang viết chương mấy, đến cảnh/đoạn nào, tiến độ số chữ mục tiêu của chương]
@@ -61,6 +65,7 @@ Giữ súc tích. Giữ nguyên chính xác tên nhân vật, tên địa điể
 const WriterUpdateSummaryPrompt = `Các tin nhắn trên là **cuộc hội thoại mới** cần được hợp nhất vào bản tóm tắt hiện có. Bản tóm tắt hiện có nằm trong thẻ <previous-summary>.
 
 Quy tắc cập nhật:
+- "Nhiệm vụ hiện tại" giữ nguyên văn, không viết lại
 - Giữ lại tất cả trạng thái nhân vật còn hợp lệ, cập nhật những gì đã thay đổi
 - Xóa các phục bút đã thu hồi, thêm các phục bút mới cài đặt
 - Đánh dấu đã sửa hoặc xóa các vấn đề thẩm định đã sửa, thêm vấn đề mới
@@ -70,6 +75,7 @@ Quy tắc cập nhật:
 
 Sử dụng cùng định dạng với bản tóm tắt trước:
 
+## Nhiệm vụ hiện tại
 ## Tiến độ hiện tại
 ## Trạng thái tức thời của nhân vật
 ## Phục bút đang hoạt động và manh mối
@@ -117,21 +123,26 @@ func (p *WriterRestorePack) Refresh(s *store.Store) {
 		return
 	}
 	progress, err := s.Progress.Load()
-	if err != nil || progress == nil {
+	if err != nil {
+		p.setWarning("đọc progress thất bại", err)
+		return
+	}
+	if progress == nil {
 		p.Clear()
 		return
 	}
-	ch := progress.CurrentChapter
-	if progress.InProgressChapter > 0 {
-		ch = progress.InProgressChapter
-	}
+	ch := writerContextChapter(progress)
 	if ch <= 0 {
 		p.Clear()
 		return
 	}
 
 	text, ok, err := buildWriterRestoreText(s, restoreBudgetTokens)
-	if err != nil || !ok {
+	if err != nil {
+		p.setWarning("đọc ngữ cảnh khôi phục thất bại", err)
+		return
+	}
+	if !ok {
 		p.Clear()
 		return
 	}
@@ -140,6 +151,13 @@ func (p *WriterRestorePack) Refresh(s *store.Store) {
 	defer p.mu.Unlock()
 	p.chapter = ch
 	p.text = text
+}
+
+func (p *WriterRestorePack) setWarning(scope string, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.chapter = 0
+	p.text = fmt.Sprintf("<post-compact-context>\n## Cảnh báo dữ liệu\n%s: %v\n</post-compact-context>", scope, err)
 }
 
 // Clear drops cached data (e.g., when switching chapters).
@@ -153,8 +171,11 @@ func (p *WriterRestorePack) Clear() {
 // Hook returns a PostSummaryHook that injects the cached restore pack.
 // The hook performs no I/O — it only reads the in-memory pack under a read lock.
 func (p *WriterRestorePack) Hook() corecontext.PostSummaryHook {
-	return func(_ context.Context, _ corecontext.SummaryInfo, _ []agentcore.AgentMessage) ([]agentcore.AgentMessage, error) {
-		msg, ok := p.buildMessage(restoreBudgetTokens)
+	return func(_ context.Context, _ corecontext.SummaryInfo, _ []agentcore.AgentMessage, room int) ([]agentcore.AgentMessage, error) {
+		msg, ok, err := p.buildMessage(min(restoreBudgetTokens, room))
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			return nil, nil
 		}
@@ -162,20 +183,20 @@ func (p *WriterRestorePack) Hook() corecontext.PostSummaryHook {
 	}
 }
 
-// buildMessage assembles the restore message within the given token budget.
-// Items are added in priority order: plan → outline → snapshots.
-// Returns false if nothing to inject.
-func (p *WriterRestorePack) buildMessage(budgetTokens int) (agentcore.Message, bool) {
+// buildMessage returns the cached restore message when it fits.
+func (p *WriterRestorePack) buildMessage(budgetTokens int) (agentcore.Message, bool, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
 	if p.text == "" {
-		return agentcore.Message{}, false
+		return agentcore.Message{}, false, nil
 	}
-	if budgetTokens > 0 && corecontext.EstimateTokens(agentcore.UserMsg(p.text)) > budgetTokens {
-		return agentcore.Message{}, false
+	msg := agentcore.UserMsg(p.text)
+	required := corecontext.EstimateTokens(msg)
+	if required > budgetTokens {
+		return agentcore.Message{}, false, fmt.Errorf("writer restore pack requires %d tokens, only %d available", required, budgetTokens)
 	}
-	return agentcore.UserMsg(p.text), true
+	return msg, true, nil
 }
 
 // truncateJSONToTokens keeps the first portion of JSON bytes that fits within

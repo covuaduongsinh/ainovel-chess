@@ -28,6 +28,7 @@ type ChapterContract struct {
 // ChapterSummary tóm tắt chương, dùng cho cửa sổ ngữ cảnh của các chương tiếp theo.
 type ChapterSummary struct {
 	Chapter    int      `json:"chapter"`
+	Title      string   `json:"title"`
 	Summary    string   `json:"summary"`
 	Characters []string `json:"characters"`
 	KeyEvents  []string `json:"key_events"`

@@ -3,7 +3,6 @@ package web
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -77,12 +76,15 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if strings.TrimSpace(req.Path) == "" {
-		writeErr(w, http.StatusBadRequest, errMsg("vui lòng nhập đường dẫn file truyện"))
-		return
-	}
 	id, ctx := s.jobs.start()
-	ch, err := s.eng.ImportFrom(ctx, imp.Options{SourcePath: req.Path, ResumeFrom: req.From})
+	ch, err := s.eng.ImportFrom(ctx, imp.Options{
+		SourcePath:         strings.TrimSpace(req.Path),
+		AutoConfirm:        req.AutoConfirm,
+		StoryResolution:    req.StoryResolution,
+		ContinueAfter:      req.ContinueAfter,
+		Guidance:           strings.TrimSpace(req.Guidance),
+		AcceptSegmentation: req.AcceptSegmentation,
+	})
 	if err != nil {
 		s.jobs.finish(id)
 		writeErr(w, http.StatusConflict, err)
@@ -90,7 +92,9 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		defer s.jobs.finish(id)
+		var last imp.Stage
 		for ev := range ch {
+			last = ev.Stage
 			done := ev.Stage == imp.StageDone || ev.Stage == imp.StageError
 			s.emitProgress(progressDTO{
 				Job: "import", ID: id, Stage: string(ev.Stage),
@@ -98,9 +102,10 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 				Error: errString(ev.Err), Done: done,
 			})
 		}
-		// Nhập thành công → tự động tiếp tục viết (nhất quán với hành vi TUI).
-		if _, err := s.eng.Resume(); err != nil {
-			slog.Warn("Tự động tiếp tục viết sau import thất bại", "module", "web", "err", err)
+		// Kênh đóng khi chưa tới trạng thái kết thúc: pipeline dừng chờ người dùng quyết định
+		// (xác nhận cách tách chương hoặc trạng thái truyện). Việc viết tiếp do host quyết (--continue).
+		if last != imp.StageDone && last != imp.StageError {
+			s.emitProgress(progressDTO{Job: "import", ID: id, Stage: string(last), Message: "Đang chờ bạn quyết định", Done: true})
 		}
 	}()
 	writeOK(w, map[string]any{"id": id})

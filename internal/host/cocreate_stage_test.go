@@ -2,6 +2,8 @@ package host
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,13 +13,14 @@ import (
 )
 
 // newFlagTestHost tao mot Host toi thieu, du de dieu khien may trang thai co cocreating va guard dong thoi.
-// emitEvent dung recover + select khong chan, dem may kenh events la du, khong can coordinator/observer.
-// Nhanh trang thai chay cua PauseForCoCreate se goi coordinator.Abort (tai su dung duong tam dung Esc da kiem tra),
-// khong o day trong unit test; o day chi bao phu trang thai khong chay va logic co/guard khong phu thuoc coordinator.
+// emitEvent dùng kênh không chặn, chỉ cần đệm events, không cần observer.
+// Nhánh đang chạy của PauseForCoCreate sẽ gọi Abort của Engine (dùng lại đường tạm dừng Esc đã kiểm chứng),
+// không test đơn vị ở đây; chỗ này chỉ phủ trạng thái không chạy và logic cờ/guard.
 func newFlagTestHost(lc lifecycle, cocreating bool) *Host {
 	return &Host{
 		lifecycle:  lc,
 		cocreating: cocreating,
+		engine:     &engine{}, // acquireExclusive kiểm tra engine.isRunning() (cổng chặn trong cửa sổ đang dừng)
 		events:     make(chan Event, 16),
 	}
 }
@@ -89,35 +92,69 @@ func TestResumeFromCoCreate_RejectsWhenNotCocreating(t *testing.T) {
 	}
 }
 
-func TestGuardExclusive(t *testing.T) {
+func TestAcquireExclusive(t *testing.T) {
 	cases := []struct {
 		name       string
 		lc         lifecycle
 		cocreating bool
+		exclusive  string
 		wantErr    string // Rong = ky vong cho phep
 	}{
-		{"running", lifecycleRunning, false, "dang chay"},
-		{"cocreating", lifecyclePaused, true, "dong sang tao"},
-		{"idle free", lifecycleIdle, false, ""},
-		{"paused free", lifecyclePaused, false, ""},
+		{"running", lifecycleRunning, false, "", "đang chạy"},
+		{"cocreating", lifecyclePaused, true, "", "đồng sáng tác giai đoạn"},
+		{"busy", lifecycleIdle, false, "nhập tiểu thuyết", "hãy hoàn tất"},
+		{"idle free", lifecycleIdle, false, "", ""},
+		{"paused free", lifecyclePaused, false, "", ""},
+	}
+	// Cửa sổ dừng của Abort: lifecycle đã là paused nhưng goroutine engine chưa thoát hẳn, vẫn phải từ chối —
+	// nếu không việc nhập sẽ ghi đồng thời cùng store với phần dọn dẹp của engine.
+	drain := newFlagTestHost(lifecyclePaused, false)
+	drain.engine.running = true
+	if err := drain.acquireExclusive("nhập tiểu thuyết"); err == nil {
+		t.Fatal("Trong lúc engine rút cạn phải từ chối tác vụ độc quyền")
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			h := newFlagTestHost(c.lc, c.cocreating)
-			err := h.guardExclusive("nhap")
+			h.exclusive = c.exclusive
+			err := h.acquireExclusive("nhập tiểu thuyết")
 			if c.wantErr == "" {
 				if err != nil {
 					t.Fatalf("Nen cho phep, got %v", err)
+				}
+				if h.exclusive != "nhập tiểu thuyết" {
+					t.Fatalf("Cho qua thì phải ghi nhận chiếm dụng, got %q", h.exclusive)
+				}
+				h.releaseExclusive()
+				if h.exclusive != "" {
+					t.Fatalf("Nhả xong thì chiếm dụng phải rỗng, got %q", h.exclusive)
 				}
 				return
 			}
 			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
 				t.Fatalf("Nen chua %q, got %v", c.wantErr, err)
 			}
-			if !strings.Contains(err.Error(), "nhap") {
-				t.Errorf("Thong bao loi nen chua action %q, got %v", "nhap", err)
+			if !strings.Contains(err.Error(), "nhập tiểu thuyết") {
+				t.Errorf("Thong bao loi nen chua action %q, got %v", "nhập tiểu thuyết", err)
 			}
 		})
+	}
+}
+
+// TestExclusiveBlocksCreationEntries canh giữ #2: khi tác vụ nền độc quyền (nhập/mô phỏng) đang chạy,
+// không chỉ tác vụ nền thứ hai bị chặn mà các lối vào ghi sáng tác (Continue/Resume) và tác vụ nền mới cũng phải bị chặn,
+// nếu không Continue sẽ để Arbiter đổi trạng thái trước khi engine bị cổng chặn, và Resume/next có thể cho engine chạy chen.
+func TestExclusiveBlocksCreationEntries(t *testing.T) {
+	h := newFlagTestHost(lifecycleIdle, false)
+	h.exclusive = "nhập tiểu thuyết"
+	if _, err := h.ImportFrom(context.Background(), imp.Options{}); err == nil {
+		t.Error("Trong lúc có tác vụ độc quyền ImportFrom phải bị từ chối")
+	}
+	if err := h.Continue("tiep tuc viet"); err == nil {
+		t.Error("Trong lúc có tác vụ độc quyền Continue phải bị từ chối (phải chặn trước phán định của Arbiter)")
+	}
+	if _, err := h.Resume(); err == nil {
+		t.Error("Trong lúc có tác vụ độc quyền Resume phải bị từ chối")
 	}
 }
 
@@ -142,7 +179,7 @@ func TestStageCoCreate_OccupancyBlocksConcurrentEntries(t *testing.T) {
 		t.Error("Continue trong cua so dong sang tao nen bi tu choi")
 	}
 
-	// Giai phong chiem dung sau khi thoat dong sang tao (o day dung Cancel; duong nap Resume can coordinator, kiem tra o lop tich hop)
+	// Thoát đồng sáng tác thì gỡ chiếm dụng (ở đây đi đường Cancel; đường can thiệp của Resume thuộc kiểm chứng tích hợp)
 	h.CancelCoCreate()
 	if h.cocreating {
 		t.Fatal("Sau khi thoat co chiem dung nen duoc giai phong")
@@ -161,7 +198,10 @@ func TestBuildStoryStateSummary_Populated(t *testing.T) {
 	if err := st.Init(); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Progress.Init("Bài thơ bóng tối", 100); err != nil {
+	if err := st.Progress.Init(100); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Book.Save(domain.BookMetadata{Title: "Bài thơ bóng tối", Synopsis: "Cậu thiếu niên truy tìm chiếc bóng thất lạc."}); err != nil {
 		t.Fatal(err)
 	}
 	p, _ := st.Progress.Load()
@@ -183,5 +223,91 @@ func TestBuildStoryStateSummary_Populated(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("Tom tat nen chua %q, thuc te:\n%s", want, got)
 		}
+	}
+}
+
+func TestBuildStoryStateSummaryUsesDynamicPlanningWording(t *testing.T) {
+	st := store.NewStore(t.TempDir())
+	if err := st.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Progress.Init(66); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Outline.SaveLayeredOutline([]domain.VolumeOutline{{
+		Index: 1, Title: "Tập một", Arcs: []domain.ArcOutline{
+			{Index: 1, Chapters: []domain.OutlineEntry{{Title: "Một"}, {Title: "Hai"}}},
+			{Index: 2, EstimatedChapters: 64},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := st.Progress.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Layered = true
+	if err := st.Progress.Save(p); err != nil {
+		t.Fatal(err)
+	}
+
+	got := buildStoryStateSummary(st)
+	if !strings.Contains(got, "hiện đã chi tiết hóa 2 chương（về sau hoạch định động theo cung）") {
+		t.Fatalf("Sai cách tính trong tóm tắt hoạch định động:\n%s", got)
+	}
+	if strings.Contains(got, "66") || strings.Contains(got, "kế hoạch 2 chương") {
+		t.Fatalf("Tóm tắt hoạch định động không được ám chỉ tổng số chương cố định:\n%s", got)
+	}
+}
+
+// Nhập thất bại để lại vùng làm việc rồi mở sách mới: phải báo nguyên nhân thật trước khi đặt lại tiến độ và phán định khởi động,
+// chứ không phải tốn một lần gọi mô hình, đổi trạng thái rồi mới báo "Engine đang chạy".
+func TestStartPreparedRefusesUnfinishedImportFirst(t *testing.T) {
+	st := store.NewStore(t.TempDir())
+	if err := st.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(st.Dir(), "meta", "import"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := newFlagTestHost(lifecycleIdle, false)
+	h.store = st
+
+	err := h.StartPrepared("viết một câu chuyện mới")
+	if err == nil || !strings.Contains(err.Error(), "nhập") {
+		t.Fatalf("Phải báo lần nhập chưa hoàn tất, got %v", err)
+	}
+	if progress, err := st.Progress.Load(); err != nil || progress != nil {
+		t.Fatalf("Trước khi bị từ chối không được khởi tạo tiến độ: progress=%+v err=%v", progress, err)
+	}
+}
+
+// TestStartingBlocksCreationEntries: trong cửa sổ khởi động lạnh lifecycle vẫn là idle, cờ starting phải tự nó
+// chặn mọi lối vào ghi sáng tác, nếu không bấm "Bắt đầu" hai lần sẽ khởi động trùng.
+func TestStartingBlocksCreationEntries(t *testing.T) {
+	st := store.NewStore(t.TempDir())
+	if err := st.Init(); err != nil {
+		t.Fatal(err)
+	}
+	h := newFlagTestHost(lifecycleIdle, false)
+	h.store = st
+	h.starting = true
+	if err := h.StartPrepared("viết một câu chuyện mới"); err == nil {
+		t.Error("Đang khởi động thì StartPrepared phải bị từ chối")
+	}
+	if !h.starting {
+		t.Error("Lần khởi động bị từ chối không được gỡ cờ starting của lần đang chạy")
+	}
+	if _, err := h.Resume(); err == nil {
+		t.Error("Đang khởi động thì Resume phải bị từ chối")
+	}
+	if err := h.Continue("viết tiếp"); err == nil {
+		t.Error("Đang khởi động thì Continue phải bị từ chối")
+	}
+	if err := h.acquireExclusive("làm truyện tranh"); err == nil {
+		t.Error("Đang khởi động thì tác vụ độc quyền phải bị từ chối")
+	}
+	if progress, _ := st.Progress.Load(); progress != nil {
+		t.Errorf("Lần khởi động bị từ chối không được khởi tạo tiến độ: %+v", progress)
 	}
 }

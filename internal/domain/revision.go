@@ -1,0 +1,144 @@
+package domain
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"time"
+)
+
+const ChapterRecordVersion = 1
+
+type ChapterOrigin string
+
+const (
+	ChapterOriginGenerated ChapterOrigin = "generated"
+	ChapterOriginUser      ChapterOrigin = "user"
+	ChapterOriginLegacy    ChapterOrigin = "legacy"
+)
+
+// ChapterFacts là toàn bộ sự thật có cấu trúc ứng với chính văn một chương, cũng là đầu vào của mọi trạng thái dẫn xuất.
+type ChapterFacts struct {
+	Title               string              `json:"title"`
+	Summary             string              `json:"summary"`
+	Characters          []string            `json:"characters"`
+	KeyEvents           []string            `json:"key_events"`
+	TimelineEvents      []TimelineEvent     `json:"timeline_events"`
+	ForeshadowUpdates   []ForeshadowUpdate  `json:"foreshadow_updates"`
+	RelationshipChanges []RelationshipEntry `json:"relationship_changes"`
+	StateChanges        []StateChange       `json:"state_changes"`
+	CastIntros          []CastIntro         `json:"cast_intros"`
+	HookType            string              `json:"hook_type,omitempty"`
+	DominantStrand      string              `json:"dominant_strand,omitempty"`
+	Feedback            *OutlineFeedback    `json:"feedback,omitempty"`
+}
+
+// StyleDelta ghi lại sở thích viết thể hiện qua bản sửa của người dùng so với phiên bản hệ thống.
+type StyleDelta struct {
+	Prose    []string         `json:"prose"`
+	Dialogue []CharacterVoice `json:"dialogue"`
+	Taboos   []string         `json:"taboos"`
+}
+
+// MergeStyleDelta hợp nhất bằng chứng văn phong lâu dài và giữ quy tắc duy nhất.
+func MergeStyleDelta(base, next StyleDelta) StyleDelta {
+	merged := StyleDelta{
+		Prose:  mergeTextRules(base.Prose, next.Prose),
+		Taboos: mergeTextRules(base.Taboos, next.Taboos),
+	}
+	voices := make(map[string]int)
+	for _, source := range [][]CharacterVoice{base.Dialogue, next.Dialogue} {
+		for _, voice := range source {
+			name := strings.TrimSpace(voice.Name)
+			idx, ok := voices[name]
+			if !ok {
+				idx = len(merged.Dialogue)
+				voices[name] = idx
+				merged.Dialogue = append(merged.Dialogue, CharacterVoice{Name: name})
+			}
+			merged.Dialogue[idx].Rules = mergeTextRules(merged.Dialogue[idx].Rules, voice.Rules)
+		}
+	}
+	return merged
+}
+
+func mergeTextRules(groups ...[]string) []string {
+	seen := make(map[string]bool)
+	var result []string
+	for _, group := range groups {
+		for _, item := range group {
+			item = strings.TrimSpace(item)
+			if item == "" || seen[item] {
+				continue
+			}
+			seen[item] = true
+			result = append(result, item)
+		}
+	}
+	return result
+}
+
+// ChapterRecord lưu chính văn chương được tiếp nhận gần nhất cùng toàn bộ sự thật của nó.
+// chapters/*.md là vùng làm việc sửa được, bản ghi này là mốc chuẩn để phát hiện sửa đổi từ bên ngoài.
+type ChapterRecord struct {
+	Version       int           `json:"version"`
+	Chapter       int           `json:"chapter"`
+	Revision      int           `json:"revision"`
+	Origin        ChapterOrigin `json:"origin"`
+	Content       string        `json:"content"`
+	ContentSHA256 string        `json:"content_sha256"`
+	Facts         ChapterFacts  `json:"facts"`
+	StyleDelta    StyleDelta    `json:"style_delta"`
+	AcceptedAt    time.Time     `json:"accepted_at"`
+}
+
+// AuthorRevisionStyle là phép chiếu văn phong xác định của mọi bản sửa người dùng đã tiếp nhận.
+type AuthorRevisionStyle struct {
+	Prose     []string         `json:"prose"`
+	Dialogue  []CharacterVoice `json:"dialogue"`
+	Taboos    []string         `json:"taboos"`
+	UpdatedAt time.Time        `json:"updated_at"`
+}
+
+type RevisionStage string
+
+const (
+	RevisionStagePrepared           RevisionStage = "prepared"
+	RevisionStageRecordsApplied     RevisionStage = "records_applied"
+	RevisionStageProjectionsApplied RevisionStage = "projections_applied"
+)
+
+type RevisionAnalysis struct {
+	ChangeSummary    string           `json:"change_summary"`
+	StoryChanged     bool             `json:"story_changed"`
+	Facts            ChapterFacts     `json:"facts"`
+	StyleDelta       StyleDelta       `json:"style_delta"`
+	OutlineImpact    *OutlineFeedback `json:"outline_impact,omitempty"`
+	DownstreamIssues []string         `json:"downstream_issues"`
+}
+
+type PendingRevisionItem struct {
+	Chapter       int              `json:"chapter"`
+	BaseSHA256    string           `json:"base_sha256"`
+	CurrentSHA256 string           `json:"current_sha256"`
+	Record        ChapterRecord    `json:"record"`
+	Analysis      RevisionAnalysis `json:"analysis"`
+}
+
+type PendingRevision struct {
+	Stage     RevisionStage         `json:"stage"`
+	Items     []PendingRevisionItem `json:"items"`
+	StartedAt time.Time             `json:"started_at"`
+	UpdatedAt time.Time             `json:"updated_at"`
+}
+
+func NormalizeChapterContent(content string) string {
+	content = strings.TrimPrefix(content, "\ufeff")
+	content = strings.ReplaceAll(content, "\r\n", "\n")
+	return strings.ReplaceAll(content, "\r", "\n")
+}
+
+func ChapterContentSHA256(content string) string {
+	sum := sha256.Sum256([]byte(NormalizeChapterContent(content)))
+	return hex.EncodeToString(sum[:])
+}

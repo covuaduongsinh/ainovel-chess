@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -19,6 +20,14 @@ import (
 // làm mẫu, dùng để so sánh "lũy kế vs N lần gần nhất" tỷ lệ hit trong cột trái, nhận diện "kéo lùi giai đoạn đầu" vs "hit thấp ổn định".
 const recentSampleCap = 10
 
+// Ngưỡng kép phán đoán đứt chuỗi cache (theo kinh nghiệm thực chứng của Claude Code): lượng trúng giảm so với lần trước quá
+// 5% (tương đối) và mức giảm ≥2000 token (tuyệt đối) mới tính là đứt — chỉ một ngưỡng tương đối thì bị nhiễu của tiền tố nhỏ
+// nhấn chìm, chỉ một ngưỡng tuyệt đối thì bỏ sót suy thoái rõ rệt của tiền tố lớn.
+const (
+	cacheBreakKeepRatio     = 0.95
+	cacheBreakMinDropTokens = 2000
+)
+
 // UsageTracker lũy kế token LLM đầu vào/đầu ra và chi phí đô la của tất cả agent trong toàn phiên.
 //
 // Cơ chế hoạt động:
@@ -28,7 +37,7 @@ const recentSampleCap = 10
 //   - Khi registry không có mô hình này, lui về msg.Usage.Cost.Total (provider tự kèm, có thể là 0)
 //   - Sau khi hot-switch mô hình (/model), các tin nhắn tiếp theo tự động tính theo mô hình mới, tin cũ giữ chi phí cũ
 //
-// Đồng thời duy trì chiều per-role (writer/editor/architect/coordinator):
+// Đồng thời duy trì chiều per-role (writer/editor/architect):
 //   - Dữ liệu hit lũy kế → hiệu quả tối ưu tổng thể
 //   - Cửa sổ trượt N lần gần nhất → phân biệt kéo lùi giai đoạn đầu vs hit thấp ổn định
 //   - Cờ CacheCapable → phân biệt "chưa bật" và "thực sự 0% hit"
@@ -42,18 +51,24 @@ type UsageTracker struct {
 	modelSet *bootstrap.ModelSet
 	store    *storepkg.Store // có thể là nil (kịch bản test), khi nil tất cả phương thức lưu trữ im lặng noop
 
-	// missingAssistantUsage lũy kế số lần "nhận tin nhắn assistant nhưng Usage là nil".
-	// Thực tế chủ yếu xảy ra khi backend tương thích OpenAI tự xây không gửi
-	// final usage chunk theo giao thức stream_options.include_usage của OpenAI ở cuối streaming —
-	// partial.Usage luôn nil, tất cả trường lũy kế đều dừng ở 0. Bộ đếm giúp UI trực tiếp
-	// báo cho người dùng "upstream không trả usage chứ không phải bên này hỏng",
-	// thay vì đau đầu với code panel cache.
+	// cacheTrack là đường nền chuỗi cache theo role (độ dài tiền tố/lượng trúng/thời điểm của lần gọi trước),
+	// dùng để phát hiện đứt chuỗi. Chỉ cập nhật trên đường Record live — replay phát lại lịch sử thì không phát hiện,
+	// nếu không mỗi lần khởi động sẽ báo nhầm các vết đứt cũ. Không lưu bền vững.
+	cacheTrack map[string]*cacheTrackState
+
+	// missingAssistantUsage đếm số lần "nhận được tin assistant nhưng Usage là nil".
+	// Thực đo cho thấy chủ yếu xảy ra khi backend tự dựng tương thích OpenAI không phát chunk usage cuối
+	// ở cuối streaming theo giao thức stream_options.include_usage của OpenAI — partial.Usage
+	// luôn là nil, mọi trường lũy kế dừng ở 0. Bộ đếm để UI nói thẳng với người dùng "upstream không trả
+	// usage chứ không phải bên này hỏng", thay vì mò mẫm trong mã bảng cache.
 	missingAssistantUsage int
 	loggedMissingUsage    bool // Cả phiên chỉ warn một lần, tránh tui.log bị tràn
 
 	// saveCh được Record kích hoạt không chặn sau khi cộng dồn; autoSaveLoop lắng nghe và ghi đĩa theo debounce.
 	// buffered=1: nhiều Record liên tiếp gộp thành một tín hiệu ghi đĩa; đầy thì bỏ, tick tiếp theo ghi cùng.
-	saveCh chan struct{}
+	saveCh       chan struct{}
+	autoSaveMu   sync.Mutex
+	autoSaveDone chan struct{}
 
 	// onCost được gọi ngoài lock sau mỗi lần ghi tài, mang theo chi phí lũy kế mới nhất (kiểm tra vượt ngưỡng BudgetSentinel).
 	// Phải đặt qua SetOnCost trước khi Record song song bắt đầu, sau đó chỉ đọc.
@@ -70,6 +85,19 @@ type usageSample struct {
 	Input     int
 }
 
+// cacheTrackState là đường nền chuỗi cache của phiên hiện tại của một role. task (văn bản nhiệm vụ spawn) là
+// danh tính phiên: đổi task = spawn mới = dòng cache mới (prompt_cache_key kèm #seq), request đầu
+// trúng thấp là chuyện thường, đổi thẳng đường nền chứ không so sánh — nếu không, khi "phiên trước rất ngắn, request đầu phiên mới có tiền tố dài hơn"
+// sẽ báo nhầm là đứt. Ngữ nghĩa của Input (gồm CacheRead, xem chú thích computeCost) đúng bằng "độ dài tiền tố
+// phía server xử lý", nhờ đó phân biệt ba hướng: tiền tố ngắn lại = nén trong phiên (hợp lệ, đặt lại đường nền);
+// tiền tố dài ra và lượng trúng tăng theo = chuỗi khỏe; tiền tố dài ra mà lượng trúng tụt mạnh = đứt.
+type cacheTrackState struct {
+	task          string
+	lastPrefix    int
+	lastCacheRead int
+	lastAt        time.Time
+}
+
 // agentTotals là bộ đếm lũy kế của một agent.
 //   - Saved là chênh lệch "nếu tính theo giá không cache" phản tính từ dữ liệu hit hiện tại
 //   - CacheCapable chỉ được đặt true khi role này đã trải qua ít nhất một lần gọi "mô hình đã biết hỗ trợ cache"
@@ -82,28 +110,29 @@ type agentTotals struct {
 	Cost         float64
 	Saved        float64
 	CacheCapable bool
+	CacheBreaks  int // Số lần đứt chuỗi cache phát hiện live (replay không tính)
 	samples      []usageSample
 	sampleIdx    int
 }
 
 func NewUsageTracker(set *bootstrap.ModelSet, store *storepkg.Store) *UsageTracker {
 	return &UsageTracker{
-		modelSet: set,
-		store:    store,
-		perAgent: make(map[string]*agentTotals, 4),
-		perModel: make(map[string]*agentTotals, 4),
-		saveCh:   make(chan struct{}, 1),
+		modelSet:   set,
+		store:      store,
+		perAgent:   make(map[string]*agentTotals, 4),
+		perModel:   make(map[string]*agentTotals, 4),
+		cacheTrack: make(map[string]*cacheTrackState, 4),
+		saveCh:     make(chan struct{}, 1),
 	}
 }
 
 // Record phân phối một tin nhắn agent vào hai đường: lũy kế / chẩn đoán.
 //
-// Lũy kế chỉ xem Usage có tồn tại không — "tin nhắn nào mang Usage" là chi tiết
-// lắp ráp của agentcore/litellm adapter (giao thức upstream đặt usage ở đỉnh response),
-// sau này quy tắc lắp ráp thay đổi cũng không cần sửa đây.
-// Chẩn đoán yêu cầu Role=Assistant và Content không rỗng, tránh AbortMsg / khôi phục ngoại lệ / tool /
-// tin nhắn user làm ô nhiễm bộ đếm missingAssistantUsage.
-func (t *UsageTracker) Record(agentName string, msg agentcore.AgentMessage) {
+// Cộng dồn chỉ xét Usage có tồn tại không — "tin nào mang Usage" là chi tiết lắp ráp của adapter agentcore/litellm
+// (giao thức upstream đặt usage ở cấp cao nhất của phản hồi), sau này quy tắc lắp ráp đổi cũng không phải sửa ở đây.
+// Chẩn đoán yêu cầu Role=Assistant và Content khác rỗng, tránh AbortMsg / khôi phục bất thường / tin tool /
+// user làm bẩn bộ đếm missingAssistantUsage.
+func (t *UsageTracker) Record(agentName, task string, msg agentcore.AgentMessage) {
 	if t == nil {
 		return
 	}
@@ -118,8 +147,62 @@ func (t *UsageTracker) Record(agentName string, msg agentcore.AgentMessage) {
 		return
 	}
 	role := agentRoleName(agentName)
+	t.noteCacheBreak(role, task, *m.Usage)
 	provider, modelName := usageActualModel(m.Usage)
 	t.accumulate(role, provider, modelName, *m.Usage)
+}
+
+// noteCacheBreak phát hiện đứt chuỗi cache (thuần quan sát, không sửa, chỉ gọi trên đường Record live).
+//
+// Phán đoán: trong cùng phiên (role+task), tiền tố (Input, gồm CacheRead) không ngắn lại mà lượng trúng so với lần trước
+// giảm >5% và mức giảm ≥2000 token. task đổi = spawn mới = dòng cache mới, đổi thẳng đường nền chứ không
+// so sánh; tiền tố ngắn lại nghĩa là nén ngữ cảnh, thuộc loại giảm hợp lệ, chỉ đặt lại đường nền chứ không cảnh báo. Quy nguyên nhân theo thứ tự ưu tiên
+// để gợi ý: khoảng cách vượt TTL → nghi hết hạn; khoảng cách rất ngắn mà byte phía client đáng lẽ ổn định → nghi server loại bỏ/
+// trôi định tuyến (trạm trung chuyển luân phiên upstream là nguyên nhân thường gặp).
+func (t *UsageTracker) noteCacheBreak(role, task string, u agentcore.Usage) {
+	now := time.Now()
+	prefix := u.Input // các provider của litellm bảo đảm Input gồm CacheRead
+
+	t.mu.Lock()
+	st := t.cacheTrack[role]
+	if st == nil || st.task != task {
+		t.cacheTrack[role] = &cacheTrackState{task: task, lastPrefix: prefix, lastCacheRead: u.CacheRead, lastAt: now}
+		t.mu.Unlock()
+		return
+	}
+	prevPrefix, prevRead, prevAt := st.lastPrefix, st.lastCacheRead, st.lastAt
+	st.lastPrefix, st.lastCacheRead, st.lastAt = prefix, u.CacheRead, now
+
+	broke := prevPrefix > 0 && prefix >= prevPrefix &&
+		float64(u.CacheRead) < float64(prevRead)*cacheBreakKeepRatio &&
+		prevRead-u.CacheRead >= cacheBreakMinDropTokens
+	if broke {
+		t.overall.CacheBreaks++
+		per := t.perAgent[role]
+		if per == nil {
+			per = &agentTotals{}
+			t.perAgent[role] = per
+		}
+		per.CacheBreaks++
+	}
+	t.mu.Unlock()
+
+	if !broke {
+		return
+	}
+	gap := now.Sub(prevAt).Round(time.Second)
+	hint := "nghi server loại bỏ/trôi định tuyến (trạm trung chuyển luân phiên upstream là nguyên nhân thường gặp)"
+	if gap > time.Hour {
+		hint = "nghi hết hạn TTL 1h"
+	} else if gap > 5*time.Minute {
+		hint = "nghi hết hạn TTL 5m"
+	}
+	slog.Warn("Đứt chuỗi cache: tiền tố không ngắn lại mà lượng trúng tụt mạnh",
+		"module", "usage", "role", role,
+		"cache_read", fmt.Sprintf("%d→%d", prevRead, u.CacheRead),
+		"prefix", fmt.Sprintf("%d→%d", prevPrefix, prefix),
+		"gap", gap.String(), "hint", hint)
+	t.notifyDirty()
 }
 
 func usageActualModel(u *agentcore.Usage) (provider, modelName string) {
@@ -247,11 +330,10 @@ func modelUsageKey(provider, modelName string) string {
 // addUsage chồng token và chi phí của một lần gọi vào một bộ totals.
 // Phải được gọi trong khi đang giữ UsageTracker.mu.
 //
-// CacheCapable ưu tiên phán định theo "thực tế": chỉ cần thấy CacheRead hoặc CacheWrite > 0
-// là đã chứng minh upstream thực sự đã làm prompt caching. CacheReadCostPer1M của registry
-// chỉ làm fallback, vì các mô hình backend tự xây (mimo-v2.5-pro / proxy nội địa v.v.)
-// thường không có trong chỉ mục giá BerriAI/litellm, nhưng Usage thực tế hoàn toàn có dữ liệu cache,
-// UI không nên nhầm phán là "chưa bật".
+// CacheCapable ưu tiên phán đoán bằng "sự thật": hễ từng thấy CacheRead hoặc CacheWrite > 0 là chứng minh
+// upstream thật sự có prompt caching. CacheReadCostPer1M trong registry chỉ là dự phòng,
+// vì mô hình backend tự dựng (mimo-v2.5-pro / proxy nội địa...) thường không có trong chỉ mục giá BerriAI/litellm
+// nhưng Usage thực tế có đủ dữ liệu cache, UI không nên phán nhầm là "chưa bật".
 func addUsage(t *agentTotals, u agentcore.Usage, cost, saved float64, capable bool) {
 	t.Input += u.Input
 	t.Output += u.Output
@@ -315,6 +397,16 @@ func (t *UsageTracker) OverallRecent() (cacheRead, input, samples int) {
 	defer t.mu.Unlock()
 	r, in := recentSums(&t.overall)
 	return r, in, len(t.overall.samples)
+}
+
+// OverallCacheBreaks trả về tổng số lần đứt chuỗi cache phát hiện live.
+func (t *UsageTracker) OverallCacheBreaks() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.overall.CacheBreaks
 }
 
 // OverallCacheCapable kiểm tra tổng thể có đã ít nhất một lần trải qua mô hình đã biết hỗ trợ cache không.
@@ -398,7 +490,28 @@ func (t *UsageTracker) StartAutoSave(ctx context.Context) {
 	if t == nil || t.store == nil {
 		return
 	}
-	go t.autoSaveLoop(ctx)
+	done := make(chan struct{})
+	t.autoSaveMu.Lock()
+	t.autoSaveDone = done
+	t.autoSaveMu.Unlock()
+	go func() {
+		defer close(done)
+		t.autoSaveLoop(ctx)
+	}()
+}
+
+// WaitAutoSave chờ lần flush cuối sau khi hủy hoàn tất. Host.Close gọi cancel trước,
+// rồi chờ ở đây, tránh autoSaveLoop và SaveNow trước khi thoát ghi đồng thời cùng một snapshot.
+func (t *UsageTracker) WaitAutoSave() {
+	if t == nil {
+		return
+	}
+	t.autoSaveMu.Lock()
+	done := t.autoSaveDone
+	t.autoSaveMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // autoSaveLoop điều tiết tín hiệu dirty tần cao thành ghi đĩa mỗi 500ms.
@@ -486,6 +599,7 @@ func totalsSnapshot(t *agentTotals) domain.AgentUsageTotals {
 		Cost:         t.Cost,
 		Saved:        t.Saved,
 		CacheCapable: t.CacheCapable,
+		CacheBreaks:  t.CacheBreaks,
 	}
 }
 
@@ -500,6 +614,7 @@ func totalsFromState(s domain.AgentUsageTotals) agentTotals {
 		Cost:         s.Cost,
 		Saved:        s.Saved,
 		CacheCapable: s.CacheCapable,
+		CacheBreaks:  s.CacheBreaks,
 	}
 }
 

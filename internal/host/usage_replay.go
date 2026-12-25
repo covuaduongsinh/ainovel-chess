@@ -31,11 +31,11 @@ type sessionRecordMeta struct {
 	Model    string `json:"model,omitempty"`
 }
 
-// ReplaySessions quet meta/sessions/coordinator.jsonl va meta/sessions/agents/*.jsonl,
+// ReplaySessions quét meta/sessions/agents/*.jsonl,
 // tich luy lai usage cua moi tin nhan assistant vao tracker. Tra ve so ban ghi da dien lai.
 //
-// Rang buoc goi: chi goi mot lan khi meta/usage.json vang (lan dau nang cap hoac thay doi schema),
-// de dien lai du lieu lich su. Luu tru hang ngay dung SaveNow / autoSaveLoop.
+// Ràng buộc gọi: chỉ gọi một lần để bù đắp khi thiếu meta/usage.json.
+// Lưu bền vững hằng ngày đi qua SaveNow / autoSaveLoop.
 //
 // Do chinh xac phu thuoc ba cap giam cap trong sessionRecord -- cap 3 (Usage va _meta deu vang)
 // chi kich hoat voi log cu hon hoac upstream bat thuong.
@@ -56,12 +56,6 @@ func (t *UsageTracker) ReplaySessions(rootDir string) (int, error) {
 	}
 
 	total := 0
-	if n, err := t.replayFile(filepath.Join(sessionsDir, "coordinator.jsonl"), "coordinator"); err != nil {
-		slog.Warn("replay coordinator session failed", "module", "usage", "err", err)
-	} else {
-		total += n
-	}
-
 	agentsDir := filepath.Join(sessionsDir, "agents")
 	walkErr := filepath.WalkDir(agentsDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -96,7 +90,7 @@ func (t *UsageTracker) ReplaySessions(rootDir string) (int, error) {
 }
 
 // replayFile quet mot file jsonl, nap tat ca tin nhan assistant co Usage vao accumulate.
-// agentName duoc caller truyen vao (coordinator hoac ten sub-agent phan tich tu ten file).
+// agentName do bên gọi phân tích từ tên tệp phiên của Worker.
 func (t *UsageTracker) replayFile(path, agentName string) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {

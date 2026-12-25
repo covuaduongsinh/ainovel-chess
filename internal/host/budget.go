@@ -20,14 +20,12 @@ const (
 
 // BudgetSentinel giám sát chi phí lũy kế, thực thi chính sách ngân sách của người dùng (khối config budget).
 //
-// Định vị hợp pháp (architecture.md §8.3/§10): Không đánh giá hành vi mô hình — vượt ngưỡng dừng máy tương đương
-// người dùng tại thời điểm đó Abort thủ công, Host chỉ thay mặt thực thi một chỉ thị đã ký trước.
-// Nó ảnh hưởng luồng điều khiển, vì vậy không phải observer, định vị là thành phần chính sách Host
-// ngang hàng với flow.Dispatcher; tầng Route/công cụ không cảm nhận.
+// Định vị hợp hiến (architecture.md §8.3/§10): không đánh giá hành vi mô hình — dừng máy khi vượt ngưỡng tương đương người dùng
+// tự Abort ngay lúc đó, Host chỉ thi hành thay một chỉ thị đã ký trước. Nó ảnh hưởng luồng điều khiển nên
+// không phải quan sát viên, định vị là thành phần chính sách của Host, ngang hàng cổng tiến chương; Route/tầng công cụ không hay biết.
 //
-// Thời điểm dừng: mặc định tại ranh giới subagent (Host gọi đồng bộ HandleBoundary), không lãng phí chương đang chạy;
-// khi hardStop=true thì vượt ngưỡng dừng ngay. Xử lý ranh giới trước khi flow.Dispatcher dispatch bước tiếp theo,
-// tầng Route/công cụ không cảm nhận ngân sách.
+// Thời điểm dừng: mặc định ở ranh giới subagent (Engine gọi đồng bộ HandleBoundary), không lãng phí chương đang bay;
+// hardStop=true thì vượt ngưỡng là dừng ngay. Xử lý biên diễn ra trước khi Engine phân công bước kế, Route/tầng công cụ không hay biết về ngân sách.
 type BudgetSentinel struct {
 	limit     float64
 	warnRatio float64
@@ -39,19 +37,17 @@ type BudgetSentinel struct {
 
 	state atomic.Int32
 
-	// Phát hiện vùng mù tính phí: mô hình không có giá trong registry và provider không tự báo cost
-	// thì mỗi lần ghi tài tăng lên $0, ngân sách âm thầm mất hiệu lực. Phán định theo "nhiều lần
-	// tăng liên tiếp bằng 0" thay vì total==0 — cách sau không bắt được kịch bản giữa chừng /model
-	// chuyển sang mô hình không giá (total dừng ở giá trị lịch sử khác 0 nhưng không tăng nữa).
-	// Mô hình miễn phí cũng kích hoạt, gợi ý "ngân sách không kích hoạt" với chúng cũng đúng.
-	lastTotal   atomic.Uint64 // math.Float64bits(chi phí lũy kế lần callback trước)
+	// Phát hiện vùng mù tính phí: mô hình không có giá trong registry và provider không tự báo cost thì mỗi lần ghi sổ tăng $0,
+	// ngân sách mất hiệu lực trong im lặng. Phán đoán theo "nhiều lần liên tiếp tăng bằng 0" chứ không phải total==0 — cách sau không bắt được
+	// tình huống đang chạy dài thì /model chuyển sang mô hình không giá (total dừng ở giá trị lịch sử khác 0 nhưng không tăng nữa).
+	// Mô hình miễn phí cũng trúng, nhắc "ngân sách sẽ không kích hoạt" cũng đúng với nó.
+	lastTotal   atomic.Uint64 // math.Float64bits(chi phí lũy kế của callback trước)
 	zeroStreak  atomic.Int32
 	blindWarned atomic.Bool
 }
 
-// blindZeroStreak bao nhiêu lần ghi tài tăng liên tiếp bằng 0 thì cảnh báo. Mô hình tính giá bình thường
-// mỗi lần tăng nhất định > 0 (cost là float lũy kế không làm tròn), lấy 5 chỉ để tránh đột biến cực đoan,
-// không phải ngưỡng chiến lược có thể điều chỉnh.
+// blindZeroStreak là số lần ghi sổ liên tiếp tăng 0 thì cảnh báo. Mô hình tính giá bình thường mỗi lần tăng chắc chắn > 0
+// (cost là float cộng dồn, không làm tròn), lấy 5 chỉ để tránh gai cực đoan, không phải ngưỡng chính sách chỉnh được.
 const blindZeroStreak = 5
 
 // NewBudgetSentinel tạo BudgetSentinel; khi chính sách chưa bật thì trả về nil (tất cả phương thức an toàn với nil).

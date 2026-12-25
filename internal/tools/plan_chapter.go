@@ -33,7 +33,7 @@ func (t *PlanChapterTool) ConcurrencySafe(_ json.RawMessage) bool { return false
 func (t *PlanChapterTool) Schema() map[string]any {
 	return schema.Object(
 		schema.Property("chapter", schema.Int("số chương")).Required(),
-		schema.Property("title", schema.String("tiêu đề chương")).Required(),
+		schema.Property("title", schema.String("tiêu đề chương tạm định; sau khi viết có thể chỉnh theo chính văn")).Required(),
 		schema.Property("goal", schema.String("mục tiêu chương này")).Required(),
 		schema.Property("conflict", schema.String("xung đột cốt lõi")).Required(),
 		schema.Property("hook", schema.String("móc câu cuối chương")).Required(),
@@ -57,7 +57,11 @@ func (t *PlanChapterTool) Execute(_ context.Context, args json.RawMessage) (json
 	if plan.Chapter <= 0 {
 		return nil, fmt.Errorf("chapter must be > 0: %w", errs.ErrToolArgs)
 	}
-	if t.store.Progress.IsChapterCompleted(plan.Chapter) {
+	completed, err := t.store.Progress.IsChapterCompleted(plan.Chapter)
+	if err != nil {
+		return nil, fmt.Errorf("load progress: %w: %w", errs.ErrStoreRead, err)
+	}
+	if completed {
 		return json.Marshal(map[string]any{
 			"chapter":   plan.Chapter,
 			"skipped":   true,

@@ -27,12 +27,14 @@ go.work.sum
 # env file
 .env
 
-# 项目级配置 dotdir（镜像 ~/.ainovel/）：config.json 含密钥，rules/ 为本地写作偏好
+# Dotdir cấu hình cấp dự án (phản chiếu ~/.ainovel/): config.json chứa khoá bí mật, rules/ là sở thích viết cục bộ
 .ainovel/
 
 # Editor/IDE
 .idea/
 .vscode/
+.cache
+.DS_Store
 
 # GoReleaser artifacts
 dist/
@@ -43,3 +45,7 @@ tasks
 refer/
 output*
 workspace/
+ainovel.db
+
+# Trạng thái công cụ OMC
+.omc/

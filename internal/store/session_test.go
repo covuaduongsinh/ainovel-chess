@@ -10,8 +10,8 @@ import (
 	"github.com/voocel/agentcore"
 )
 
-// TestSessionStore_MetaInjected_AssistantWithUsage xac nhan chi co tin nhan "assistant + co Usage"
-// moi duoc gan them _meta, day la dieu kien tien quyet de tinh gia chinh xac tren duong dan replay.
+// TestSessionStore_MetaInjected_AssistantWithUsage xác nhận chỉ tin nhắn "assistant + has Usage"
+// mới được gắn _meta, đây là tiền đề để đường replay tính giá chính xác.
 func TestSessionStore_MetaInjected_AssistantWithUsage(t *testing.T) {
 	dir := t.TempDir()
 	s := NewSessionStore(newIO(dir))
@@ -20,19 +20,19 @@ func TestSessionStore_MetaInjected_AssistantWithUsage(t *testing.T) {
 	})
 	logger := s.SubAgentLogger(lookup)
 
-	logger("writer", "viet chuong 1", agentcore.Message{
+	logger("writer", "Viết chương 1", agentcore.Message{
 		Role:  agentcore.RoleUser,
 		Usage: nil,
 	})
-	logger("writer", "viet chuong 1", agentcore.Message{
+	logger("writer", "Viết chương 1", agentcore.Message{
 		Role: agentcore.RoleAssistant,
 		Usage: &agentcore.Usage{
 			Input: 1000, Output: 200, CacheRead: 800, TotalTokens: 1200,
 		},
 	})
-	logger("writer", "viet chuong 1", agentcore.Message{
+	logger("writer", "Viết chương 1", agentcore.Message{
 		Role:  agentcore.RoleAssistant,
-		Usage: nil, // assistant nhung khong co usage (luong phat truc tuyen chua mang final usage chunk)
+		Usage: nil, // assistant nhưng không có usage (stream không kèm chunk usage cuối)
 	})
 
 	entries := readJSONL(t, filepath.Join(dir, "meta/sessions/agents/writer-ch01.jsonl"))
@@ -54,9 +54,8 @@ func TestSessionStore_MetaInjected_AssistantWithUsage(t *testing.T) {
 	}
 }
 
-// TestSessionStore_MetaModelSwitch xac nhan sau khi chuyen doi mo hinh trong qua trinh chay,
-// _meta cua cac tin nhan tiep theo cung thay doi theo. Day la ho tro chinh xac cua phuong an B
-// cho viec "chuyen doi /model trong cung tien trinh".
+// TestSessionStore_MetaModelSwitch xác nhận đổi mô hình khi đang chạy thì _meta của tin nhắn sau cũng đổi theo.
+// Đây là hỗ trợ chính xác của phương án B cho việc "đổi /model trong cùng tiến trình".
 func TestSessionStore_MetaModelSwitch(t *testing.T) {
 	dir := t.TempDir()
 	s := NewSessionStore(newIO(dir))
@@ -67,9 +66,9 @@ func TestSessionStore_MetaModelSwitch(t *testing.T) {
 	})
 	logger := s.SubAgentLogger(lookup)
 
-	logger("writer", "viet chuong 1", makeAssistantWithUsage())
-	current = "model-b" // mo phong chuyen doi /model
-	logger("writer", "viet chuong 1", makeAssistantWithUsage())
+	logger("writer", "Viết chương 1", makeAssistantWithUsage())
+	current = "model-b" // Mô phỏng đổi /model
+	logger("writer", "Viết chương 1", makeAssistantWithUsage())
 
 	entries := readJSONL(t, filepath.Join(dir, "meta/sessions/agents/writer-ch01.jsonl"))
 	if len(entries) != 2 {
@@ -86,24 +85,44 @@ func TestSessionStore_MetaModelSwitch(t *testing.T) {
 	}
 }
 
-// TestSessionStore_NilLookup xac nhan khi lookup=nil (nhu duong dan cocreate) viec ghi van binh thuong,
-// chi la khong co _meta, giu tuong thich nguoc.
+// TestSessionStore_NilLookup xác nhận khi lookup=nil việc ghi vẫn bình thường,
+// chỉ là không có _meta.
 func TestSessionStore_NilLookup(t *testing.T) {
 	dir := t.TempDir()
 	s := NewSessionStore(newIO(dir))
-	logger := s.CoordinatorLogger(nil)
-	logger(makeAssistantWithUsage())
+	logger := s.SubAgentLogger(nil)
+	logger("writer", "Viết chương 1", makeAssistantWithUsage())
 
-	entries := readJSONL(t, filepath.Join(dir, "meta/sessions/coordinator.jsonl"))
+	rel, err := s.subAgentPath("writer", "Viết chương 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := readJSONL(t, filepath.Join(dir, rel))
 	if len(entries) != 1 {
 		t.Fatalf("entries=%d want 1", len(entries))
 	}
 	if _, has := entries[0]["_meta"]; has {
 		t.Errorf("nil lookup should not produce _meta")
 	}
-	// Nhung cac truong khac (role/usage) phai binh thuong
+	// Nhưng các trường khác (role/usage) phải bình thường
 	if entries[0]["role"] != "assistant" {
 		t.Errorf("role lost: %v", entries[0]["role"])
+	}
+}
+
+func TestSessionStoreContinuesAgentSequenceAcrossRestarts(t *testing.T) {
+	dir := t.TempDir()
+	first := NewSessionStore(newIO(dir)).SubAgentLogger(nil)
+	first("architect_long", "xử lý phản hồi", makeAssistantWithUsage())
+
+	second := NewSessionStore(newIO(dir)).SubAgentLogger(nil)
+	second("architect_long", "mở rộng dàn ý", makeAssistantWithUsage())
+
+	if got := len(readJSONL(t, filepath.Join(dir, "meta/sessions/agents/architect_long-001.jsonl"))); got != 1 {
+		t.Fatalf("first session entries = %d, want 1", got)
+	}
+	if got := len(readJSONL(t, filepath.Join(dir, "meta/sessions/agents/architect_long-002.jsonl"))); got != 1 {
+		t.Fatalf("second session entries = %d, want 1", got)
 	}
 }
 

@@ -361,10 +361,10 @@ Mở bằng nút **⇲ Nhập truyện**. Dùng khi bạn **đã có một truy�
 | Ô / Nút | Ý nghĩa |
 |---|---|
 | **Đường dẫn file truyện** | Đường dẫn tới file `.txt` hoặc `.md`. Vd: `D:\truyen\tieu-thuyet.txt`. |
-| **Bắt đầu từ chương** | Viết tiếp từ chương nào. `0` = từ đầu (mặc định). |
 | Nút **Hủy** / **Nhập** | Hủy, hoặc bắt đầu nhập. Khi nhập, một **cửa sổ tiến trình** hiện ra để theo dõi (xem [7.7](#77-cửa-sổ-tiến-trình)). |
 
-Phần mềm sẽ **tự suy ngược ra tiền đề, nhân vật, dàn ý** từ nội dung file rồi mới viết tiếp.
+Phần mềm sẽ **tự suy ngược ra tiền đề, nhân vật, dàn ý** từ nội dung file rồi mới viết tiếp. Chỉ nhập được
+vào tác phẩm còn trống; nếu lần nhập bị ngắt giữa chừng, nhập lại sẽ làm tiếp phần còn thiếu.
 
 ### 7.3 Cửa sổ "Phỏng tác (mô phỏng văn phong)"
 
@@ -473,7 +473,7 @@ Bạn **không cần dừng** AI. Bất cứ lúc nào đang viết:
 ### 8.5 Nhập một truyện có sẵn để viết tiếp
 
 1. Bấm **⇲ Nhập truyện**.
-2. Điền **Đường dẫn file truyện** (`.txt`/`.md`), chọn **Bắt đầu từ chương** nếu cần.
+2. Điền **Đường dẫn file truyện** (`.txt`/`.md`).
 3. Bấm **Nhập** → theo dõi cửa sổ **Tiến trình** cho tới khi xong, rồi viết tiếp như bình thường.
 
 ### 8.6 Khôi phục sau khi tắt máy / mất điện

@@ -14,7 +14,7 @@ import (
 
 type modelRuntime interface {
 	ConfiguredProviders() []string
-	ConfiguredModels(provider string) []string
+	ConfiguredModelOptions(provider string) []host.ConfiguredModel
 	CurrentModelSelection(role string) (string, string, bool)
 	AvailableThinking(role string) []agentcore.ThinkingLevel
 	CurrentThinking(role string) string
@@ -38,7 +38,6 @@ type modelRoleOption struct {
 
 var modelRoleOptions = []modelRoleOption{
 	{Key: "default", Label: "Mặc định"},
-	{Key: "coordinator", Label: "Coordinator"},
 	{Key: "architect", Label: "Architect"},
 	{Key: "writer", Label: "Writer"},
 	{Key: "editor", Label: "Editor"},
@@ -94,9 +93,12 @@ type modelSwitchState struct {
 	modelIdx    int
 	thinkingIdx int
 	providers   []string
-	models      []string
+	models      []host.ConfiguredModel
 	thinking    []thinkingOption
-	message     string
+	// initialThinkingKey ghi giá trị chọn ban đầu của trường cường độ cho vai này lúc mở panel. Chỉ khi người dùng thực sự đổi
+	// trường đó mới ghi lại — ý định cường độ đã lưu có thể cao hơn năng lực model hiện tại mà panel không hiển thị được, không thể xóa nhầm chỉ vì "không động tới".
+	initialThinkingKey string
+	message            string
 }
 
 func newModelSwitchState(rt modelRuntime, roleHint string) *modelSwitchState {
@@ -122,7 +124,7 @@ func normalizeRoleKey(role string) string {
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case "", "default":
 		return "default"
-	case "coordinator", "architect", "writer", "editor":
+	case "architect", "writer", "editor":
 		return strings.ToLower(strings.TrimSpace(role))
 	default:
 		return ""
@@ -148,7 +150,18 @@ func (s *modelSwitchState) model() string {
 	if len(s.models) == 0 || s.modelIdx < 0 || s.modelIdx >= len(s.models) {
 		return ""
 	}
-	return s.models[s.modelIdx]
+	return s.models[s.modelIdx].Name
+}
+
+func (s *modelSwitchState) modelLabel() string {
+	if len(s.models) == 0 || s.modelIdx < 0 || s.modelIdx >= len(s.models) {
+		return ""
+	}
+	model := s.models[s.modelIdx]
+	if window := formatContextWindow(model.ContextWindow); window != "" {
+		return model.Name + " · " + window
+	}
+	return model.Name
 }
 
 func (s *modelSwitchState) thinkingKey() string {
@@ -215,14 +228,14 @@ func (s *modelSwitchState) syncSelection(rt modelRuntime) {
 }
 
 func (s *modelSwitchState) syncModels(rt modelRuntime, preferred string) {
-	s.models = rt.ConfiguredModels(s.provider())
+	s.models = rt.ConfiguredModelOptions(s.provider())
 	s.modelIdx = 0
 	if len(s.models) == 0 {
 		return
 	}
 	preferred = strings.TrimSpace(preferred)
 	for i, model := range s.models {
-		if model == preferred {
+		if model.Name == preferred {
 			s.modelIdx = i
 			return
 		}
@@ -232,6 +245,7 @@ func (s *modelSwitchState) syncModels(rt modelRuntime, preferred string) {
 func (s *modelSwitchState) syncThinking(rt modelRuntime) {
 	s.thinking = thinkingOptionsFor(rt, s.role())
 	s.thinkingIdx = thinkingIndexOf(s.thinking, rt.CurrentThinking(s.role()))
+	s.initialThinkingKey = s.thinkingKey()
 }
 
 func (s *modelSwitchState) apply(rt modelRuntime) error {
@@ -245,18 +259,18 @@ func (s *modelSwitchState) apply(rt modelRuntime) error {
 	if err := rt.SwitchModel(s.role(), s.provider(), s.model()); err != nil {
 		return err
 	}
-	s.syncThinking(rt)
-	// Cường độ suy luận độc lập với model: chỉ áp dụng khi có thay đổi so với giá trị hiện tại, tránh lưu trữ/sự kiện thừa.
-	if wantThinking != strings.ToLower(strings.TrimSpace(rt.CurrentThinking(s.role()))) {
+	// Cường độ suy luận độc lập với model: chỉ ghi lại khi người dùng thực sự đổi trường cường độ, tránh làm mất ý định cao
+	// mà panel không hiển thị được (model hiện tại không đủ năng lực) thành giá trị mặc định ban đầu.
+	if wantThinking != s.initialThinkingKey {
 		if err := rt.SetRoleThinking(s.role(), wantThinking); err != nil {
 			return err
 		}
-		s.syncThinking(rt)
 	}
+	s.syncThinking(rt)
 	return nil
 }
 
-// applyModelAutoPreset áp một preset Claude (theo presetKey) cho cả bốn vai qua provider
+// applyModelAutoPreset áp một preset Claude (theo presetKey) cho cả ba vai và mục "default" qua provider
 // claude-code, mỗi thay đổi tự lưu vào config. presetKey rỗng = "Chuẩn"; key lạ = báo lỗi.
 // Yêu cầu provider "claude-code" đã được cấu hình (chạy setup chọn Claude Code).
 func (m Model) applyModelAutoPreset(presetKey string) (tea.Model, tea.Cmd) {
@@ -341,7 +355,7 @@ func renderModelSwitchBar(width int, state *modelSwitchState) string {
 
 	row1 := renderModelField("Vai trò", state.roleLabel(), state.focus == modelFocusRole)
 	row2 := renderModelField("Provider", state.provider(), state.focus == modelFocusProvider)
-	row3 := renderModelField("Model", state.model(), state.focus == modelFocusModel)
+	row3 := renderModelField("Model", state.modelLabel(), state.focus == modelFocusModel)
 	row4 := renderModelField("Cường độ suy luận", state.thinkingLabel(), state.focus == modelFocusThinking)
 	hint := lipgloss.NewStyle().
 		Foreground(colorDim).

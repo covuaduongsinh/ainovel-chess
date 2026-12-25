@@ -1,9 +1,34 @@
 package domain
 
-// Novel thông tin meta của tiểu thuyết.
-type Novel struct {
-	Name          string `json:"name"`
-	TotalChapters int    `json:"total_chapters"`
+import (
+	"fmt"
+	"strings"
+)
+
+// BookMetadata là thông tin tác phẩm hướng đến độc giả và ấn phẩm.
+// Thiết định sáng tác thuộc Foundation, tiến độ chạy thuộc Progress, cả hai đều không chứa dữ liệu này.
+type BookMetadata struct {
+	Title    string `json:"title"`
+	Synopsis string `json:"synopsis"`
+}
+
+// Normalized trả về giá trị chuẩn hoá có thể lưu bền và so sánh.
+func (b BookMetadata) Normalized() BookMetadata {
+	b.Title = strings.TrimSpace(b.Title)
+	b.Synopsis = strings.TrimSpace(b.Synopsis)
+	return b
+}
+
+// Validate kiểm tra các trường bắt buộc của thông tin tác phẩm.
+func (b BookMetadata) Validate() error {
+	b = b.Normalized()
+	if b.Title == "" {
+		return fmt.Errorf("book title is required")
+	}
+	if b.Synopsis == "" {
+		return fmt.Errorf("book synopsis is required")
+	}
+	return nil
 }
 
 // OutlineEntry mục dàn ý, tương ứng với một chương.
@@ -30,12 +55,24 @@ type Character struct {
 type VolumeOutline struct {
 	Index int          `json:"index"`
 	Title string       `json:"title"`
-	Theme string       `json:"theme"` // xung đột/chủ đề cốt lõi của tập này
+	Theme string       `json:"theme"`           // xung đột/chủ đề cốt lõi của tập này
+	Final bool         `json:"final,omitempty"` // tập kết: toàn sách khép lại ở tập này (architect tuyên bố khi append_volume)
 	Arcs  []ArcOutline `json:"arcs"`
 }
 
 // IsExpanded kiểm tra tập đã được mở rộng chưa (có cấu trúc cung).
 func (v *VolumeOutline) IsExpanded() bool { return len(v.Arcs) > 0 }
+
+// FinaleVolume trả về số thứ tự tập kết đã tuyên bố, chưa tuyên bố thì trả về 0.
+// Sự thật kết thúc = "tập cuối cùng mang cờ Final": sau khi tuyên bố toàn sách vào trạng thái thu tuyến (hoạch định thu tuyến,
+// viết xong cấu trúc tập cuối là hoàn tất); nếu sau đó lại thêm tập mới không đánh dấu, tập mới thành tập cuối,
+// trạng thái thu tuyến tự nhiên được gỡ, nên không cần công cụ thu hồi, trạng thái luôn suy được từ dữ liệu dàn ý.
+func FinaleVolume(volumes []VolumeOutline) int {
+	if n := len(volumes); n > 0 && volumes[n-1].Final {
+		return volumes[n-1].Index
+	}
+	return 0
+}
 
 // StoryCompass la bàn hướng kết thúc, thay thế danh sách tập khung xương cố định.
 // Architect có thể cập nhật ở mỗi ranh giới tập, cho phép hướng câu chuyện tiến hóa theo sáng tác.
@@ -58,10 +95,18 @@ type ArcOutline struct {
 // IsExpanded kiểm tra cung đã được mở rộng chưa (có chương chi tiết).
 func (a *ArcOutline) IsExpanded() bool { return len(a.Chapters) > 0 }
 
-// TotalChapters tính tổng số chương kế hoạch hiện tại của dàn ý phân lớp.
-// Cung đã mở rộng tính theo số chương thực tế, cung khung xương tính theo EstimatedChapters.
-// Progress.TotalChapters dùng nó để xác định chiến lược ngữ cảnh truyện dài; chương thực sự có thể viết vẫn đến từ FlattenOutline.
-func TotalChapters(volumes []VolumeOutline) int {
+// ArcExpansion là bản hoạch định đầy đủ của Architect cho một cung chưa viết tại ranh giới cấu trúc.
+// Title/Goal không phải bản sao máy móc của khung xương: mô hình có thể dựa trên chính văn đã hoàn thành để sửa kế hoạch chưa diễn ra.
+type ArcExpansion struct {
+	Title    string         `json:"title"`
+	Goal     string         `json:"goal"`
+	Chapters []OutlineEntry `json:"chapters"`
+}
+
+// EstimatedChapterCapacity tính ước lượng sức chứa nội bộ của dàn ý phân lớp: cung đã mở rộng theo số chương thực,
+// cung khung xương theo EstimatedChapters. Nó chỉ dùng cho chiến lược ngữ cảnh, không phải tổng số chương toàn sách;
+// chương đã chi tiết hoá và viết được luôn đến từ FlattenOutline, cấm phơi giá trị này cho người dùng hay mô hình.
+func EstimatedChapterCapacity(volumes []VolumeOutline) int {
 	n := 0
 	for _, v := range volumes {
 		for _, a := range v.Arcs {

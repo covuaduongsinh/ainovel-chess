@@ -5,8 +5,9 @@
 // Đọc/ghi của các miền chính (Progress, Outline, Drafts, Summaries, v.v.) không chặn nhau;
 // WorldStore gộp nhiều miền nhỏ ít dùng vào chung một khóa.
 //
-// Gốc tổng hợp Store giữ tham chiếu đến tất cả lưu trữ con, và chịu trách nhiệm
-// các thao tác nguyên tử liên miền (ExpandArc, AppendVolume, ClearHandledSteer).
+// Gốc tổng hợp Store giữ tham chiếu đến tất cả lưu trữ con, và điều phối tuần tự các thao tác liên miền
+// (ExpandArc, AppendVolume, ClearHandledSteer); nhiều tệp không tạo thành commit nguyên tử giao dịch,
+// việc gọi dựa vào thứ tự ghi an toàn, lỗi tường minh và phát lại bất biến cùng tham số để khôi phục.
 //
 // Phân chia lưu trữ con:
 //   - ProgressStore: trạng thái tiến độ chính (meta/progress.json)

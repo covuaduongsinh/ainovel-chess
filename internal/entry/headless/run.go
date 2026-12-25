@@ -1,4 +1,4 @@
-﻿package headless
+package headless
 
 import (
 	"context"
@@ -13,13 +13,11 @@ import (
 	"github.com/voocel/ainovel-cli/internal/domain"
 	"github.com/voocel/ainovel-cli/internal/entry/startup"
 	"github.com/voocel/ainovel-cli/internal/host"
-	"github.com/voocel/ainovel-cli/internal/logger"
 	"github.com/voocel/ainovel-cli/internal/store"
 )
 
 type Options struct {
 	Prompt string
-	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
 }
@@ -36,40 +34,34 @@ func Run(cfg bootstrap.Config, bundle assets.Bundle, opts Options) error {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	stdin := opts.Stdin
-	if stdin == nil {
-		stdin = os.Stdin
-	}
-
-	eng, err := host.New(cfg, bundle)
+	eng, err := host.New(cfg, bundle, host.WithFileLog("headless.log", false))
 	if err != nil {
 		return err
 	}
-	eng.AskUser().SetHandler(newTerminalAskUser(stdin, stderr).handle)
-	cleanup := logger.SetupFile(eng.Dir(), "headless.log", false)
-	defer cleanup()
 	defer eng.Close()
+	if logErr := eng.FileLogError(); logErr != nil {
+		fmt.Fprintf(stderr, "cảnh báo: không dùng được log ra tệp, tiếp tục dùng log trên terminal: %v\n", logErr)
+	}
 	// Khi chạy xong / trả lỗi, xuất một bản chẩn đoán đã ẩn thông tin nhạy cảm, tiện cho người dùng headless khi báo issue.
 	// (Tiến trình bị kill từ ngoài không đi qua defer, vẫn cần dùng /diag thủ công trong TUI.)
-	defer func() { _, _ = diag.Export(store.NewStore(eng.Dir())) }()
+	defer func() {
+		if _, err := diag.Export(store.NewStore(eng.Dir())); err != nil {
+			fmt.Fprintf(stderr, "cảnh báo: xuất báo cáo chẩn đoán thất bại: %v\n", err)
+		}
+	}()
 
 	prompt := strings.TrimSpace(opts.Prompt)
 	if prompt != "" {
-		plan, err := startup.PrepareQuick(startup.Request{
-			Mode:        startup.ModeQuick,
-			UserPrompt:  prompt,
-			OutputDir:   eng.Dir(),
-			Interactive: true,
-		})
+		prompt, err = startup.PrepareQuick(prompt)
 		if err != nil {
 			return err
 		}
 		fmt.Fprintf(stderr, "headless khởi động: %s\n", eng.Dir())
 		// Phía khởi động tạo xác định snapshot quy tắc người dùng cho cuốn này (chuẩn hóa từ prompt gốc), phải chạy trước StartPrepared.
-		if err := eng.PrepareUserRules(context.Background(), plan.RawPrompt); err != nil {
+		if err := eng.PrepareUserRules(context.Background(), prompt); err != nil {
 			return err
 		}
-		if err := eng.StartPrepared(plan.StartPrompt); err != nil {
+		if err := eng.StartPrepared(prompt); err != nil {
 			return err
 		}
 	} else {
@@ -77,10 +69,7 @@ func Run(cfg bootstrap.Config, bundle assets.Bundle, opts Options) error {
 		if err != nil {
 			return err
 		}
-		roundHasContent, err := replayQueue(items, stdout, stderr)
-		if err != nil {
-			return err
-		}
+		replayQueue(items, stderr)
 		label, err := eng.Resume()
 		if err != nil {
 			return err
@@ -89,7 +78,7 @@ func Run(cfg bootstrap.Config, bundle assets.Bundle, opts Options) error {
 			return fmt.Errorf("chế độ headless cần --prompt, hoặc thư mục đầu ra %q phải có phiên có thể khôi phục", eng.Dir())
 		}
 		fmt.Fprintf(stderr, "headless khôi phục: %s (%s)\n", eng.Dir(), label)
-		return consume(eng, stdout, stderr, roundHasContent)
+		return consume(eng, stdout, stderr, false)
 	}
 
 	return consume(eng, stdout, stderr, false)
@@ -180,33 +169,12 @@ func writeEvent(w io.Writer, ev host.Event) {
 	fmt.Fprintf(w, "[%s] [%s] %s\n", ts, ev.Category, ev.Summary)
 }
 
-func replayQueue(items []domain.RuntimeQueueItem, stdout, stderr io.Writer) (bool, error) {
-	var roundHasContent bool
+func replayQueue(items []domain.RuntimeQueueItem, stderr io.Writer) {
 	for _, item := range items {
-		switch item.Kind {
-		case domain.RuntimeQueueUIEvent:
-			writeEvent(stderr, host.Event{
-				Time:     item.Time,
-				Category: item.Category,
-				Summary:  item.Summary,
-			})
-		case domain.RuntimeQueueStreamClear:
-			if roundHasContent {
-				if _, err := io.WriteString(stdout, "\n\n"); err != nil {
-					return roundHasContent, err
-				}
-				roundHasContent = false
-			}
-		case domain.RuntimeQueueStreamDelta:
-			text := host.ReplayDeltaText(item)
-			if text == "" {
-				continue
-			}
-			if _, err := io.WriteString(stdout, text); err != nil {
-				return roundHasContent, err
-			}
-			roundHasContent = true
-		}
+		writeEvent(stderr, host.Event{
+			Time:     item.Time,
+			Category: item.Category,
+			Summary:  item.Summary,
+		})
 	}
-	return roundHasContent, nil
 }

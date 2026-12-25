@@ -25,8 +25,8 @@ func renderEventContent(events []host.Event, width, spinnerFrame int) string {
 	return b.String()
 }
 
-// eventRunningFrames là frame spinner dùng cho sự kiện dạng gọi đang tiến hành (bubbles.Spinner.Dot, độc lập với thanh trên MiniDot).
-var eventRunningFrames = toolSpinnerFrames
+// Frame spinner dùng cho sự kiện dạng gọi đang tiến hành (bubbles.Spinner.Dot, độc lập với thanh trên MiniDot).
+var eventRunningFrames = eventSpinnerFrames
 
 func runningSpinner(frame int) string {
 	return eventRunningFrames[frame%len(eventRunningFrames)]
@@ -44,6 +44,36 @@ func renderEventLine(ev host.Event, width, spinnerFrame int) string {
 	durStr := renderEventDuration(ev.Duration)
 
 	switch {
+	case ev.Category == "ANSWER":
+		// Câu trả lời là nội dung người dùng cần đọc đầy đủ, xuống dòng riêng; sự kiện trạng thái vẫn giữ một dòng.
+		icon := lipgloss.NewStyle().Foreground(colorContext).Render("✦")
+		prefix := tsStr + " " + indent + icon + " "
+		padding := strings.Repeat(" ", lipgloss.Width(prefix))
+		lines := wrapStreamText(ev.Summary, max(2, width-lipgloss.Width(prefix)))
+		style := lipgloss.NewStyle().Foreground(bodyTextColor)
+		for i := range lines {
+			lines[i] = style.Render(lines[i])
+		}
+		return prefix + strings.Join(lines, "\n"+padding)
+
+	case ev.Category == "DECISION":
+		var icon string
+		switch {
+		case running:
+			icon = lipgloss.NewStyle().Foreground(colorContext).Bold(true).Render(runningSpinner(spinnerFrame))
+		case ev.Failed:
+			icon = lipgloss.NewStyle().Foreground(colorError).Bold(true).Render("✕")
+		default:
+			icon = lipgloss.NewStyle().Foreground(colorSuccess).Render("✓")
+		}
+		name := lipgloss.NewStyle().Foreground(colorContext).Bold(true).Render("ARBITER")
+		label := lipgloss.NewStyle().Foreground(colorMuted).Render("(" + truncate(ev.Summary, maxSumW-9) + ")")
+		line := tsStr + " " + icon + " " + name + label
+		if !running {
+			line += durStr
+		}
+		return line
+
 	case ev.Category == "DISPATCH":
 		// Ba trạng thái: đang tiến hành (accent spinner + in đậm) / thất bại (đỏ ✕) / hoàn thành (xanh ✓)
 		var icon string
@@ -66,35 +96,8 @@ func renderEventLine(ev host.Event, width, spinnerFrame int) string {
 		}
 		return line
 
-	case ev.Category == "DONE":
-		// Tương thích dữ liệu replay cũ; quy trình mới không còn tạo sự kiện DONE độc lập
-		icon := lipgloss.NewStyle().Foreground(colorSuccess).Render("✓")
-		color := eventAgentColor(ev.Agent)
-		name := lipgloss.NewStyle().Foreground(color).Render(agentDisplayName(ev.Agent))
-		return tsStr + " " + icon + " " + name + durStr
-
-	case ev.Category == "TOOL" && ev.Depth == 0:
-		// Công cụ của chính coordinator
-		var icon, sum string
-		switch {
-		case running:
-			icon = lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(runningSpinner(spinnerFrame))
-			sum = lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render(truncate(ev.Summary, maxSumW))
-		case ev.Failed:
-			icon = lipgloss.NewStyle().Foreground(colorError).Bold(true).Render("✕")
-			sum = lipgloss.NewStyle().Foreground(colorError).Render(truncate(ev.Summary, maxSumW))
-		default:
-			icon = lipgloss.NewStyle().Foreground(colorTool).Render("◇")
-			sum = lipgloss.NewStyle().Foreground(colorTool).Render(truncate(ev.Summary, maxSumW))
-		}
-		line := tsStr + " " + icon + " " + sum
-		if !running {
-			line += durStr
-		}
-		return line
-
 	case ev.Category == "TOOL":
-		// Công cụ nội bộ của subagent (Depth=1)
+		// Công cụ nội bộ của Worker (Depth=1)
 		var icon, sum string
 		switch {
 		case running:
@@ -113,19 +116,27 @@ func renderEventLine(ev host.Event, width, spinnerFrame int) string {
 		}
 		return line
 
+	case ev.Category == "MODEL":
+		// Phản hồi model thành công trả về là rời khỏi luồng sự kiện (applyEventProjection), ở đây chỉ còn hai trạng thái đang chạy và thất bại.
+		var icon, sum string
+		if running {
+			icon = lipgloss.NewStyle().Foreground(colorContext).Bold(true).Render(runningSpinner(spinnerFrame))
+			sum = lipgloss.NewStyle().Foreground(colorContext).Bold(true).Render(truncate(ev.Summary, maxSumW))
+			durStr = renderEventDuration(time.Since(ev.Time))
+		} else {
+			icon = lipgloss.NewStyle().Foreground(colorError).Render("✕")
+			sum = lipgloss.NewStyle().Foreground(colorError).Render(truncate(ev.Summary, maxSumW))
+		}
+		return tsStr + " " + indent + icon + " " + sum + durStr
+
 	case ev.Category == "ERROR":
 		icon := lipgloss.NewStyle().Foreground(colorError).Bold(true).Render("✕")
 		errStyle := lipgloss.NewStyle().Foreground(colorError)
-		lines := wrapStreamText(ev.Summary, maxSumW)
-		first := tsStr + " " + indent + icon + " " + errStyle.Render(lines[0])
-		pad := strings.Repeat(" ", 10+len(indent))
-		for _, l := range lines[1:] {
-			first += "\n" + pad + errStyle.Render(l)
-		}
+		line := tsStr + " " + indent + icon + " " + errStyle.Render(truncate(ev.Summary, maxSumW))
 		if durStr != "" {
-			first += durStr
+			line += durStr
 		}
-		return first
+		return line
 
 	case ev.Category == "SYSTEM":
 		icon := lipgloss.NewStyle().Foreground(colorAccent).Render("⚙")
@@ -133,7 +144,12 @@ func renderEventLine(ev host.Event, width, spinnerFrame int) string {
 		if ev.Level == "warn" {
 			sumColor = colorAccent
 		}
-		sum := lipgloss.NewStyle().Foreground(sumColor).Render(truncate(ev.Summary, maxSumW))
+		text := truncate(ev.Summary, maxSumW)
+		if cd := retryCountdown(ev.RetryAt, time.Now()); cd != "" {
+			cd = " · " + cd
+			text = truncate(ev.Summary, max(20, maxSumW-lipgloss.Width(cd))) + cd
+		}
+		sum := lipgloss.NewStyle().Foreground(sumColor).Render(text)
 		return tsStr + " " + indent + icon + " " + sum
 
 	case ev.Category == "USER":
@@ -164,11 +180,26 @@ func renderEventLine(ev host.Event, width, spinnerFrame int) string {
 	}
 }
 
+// retryCountdown trả về chữ đếm ngược thử lại ("thử lại sau 7s"); chưa đặt hạn hoặc đã tới (yêu cầu đang trên đường) thì trả rỗng.
+// Sự kiện chỉ mang mốc hạn, số giây còn lại tính lúc render — spinner tick kích vẽ lại tạo đếm ngược từng giây,
+// panel sự kiện và panel nhập dùng chung (khớp cơ chế cập nhật tại chỗ "cùng ID/Key một dòng nhảy").
+func retryCountdown(retryAt, now time.Time) string {
+	if retryAt.IsZero() {
+		return ""
+	}
+	remain := retryAt.Sub(now)
+	if remain <= 0 {
+		return ""
+	}
+	secs := int((remain + time.Second - 1) / time.Second)
+	return fmt.Sprintf("thử lại sau %ds", secs)
+}
+
 // renderDispatchSummary render tóm tắt DISPATCH: tên Agent dùng màu vai trò, nhiệm vụ dùng màu nhạt.
 func renderDispatchSummary(summary string, maxW int) string {
 	agentName := summary
 	taskPart := ""
-	if idx := strings.Index(summary, "（"); idx > 0 {
+	if idx := strings.Index(summary, " ("); idx > 0 {
 		agentName = summary[:idx]
 		taskPart = summary[idx:]
 	}

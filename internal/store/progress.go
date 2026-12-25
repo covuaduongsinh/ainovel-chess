@@ -45,15 +45,14 @@ func (s *ProgressStore) saveUnlocked(p *domain.Progress) error {
 }
 
 // Init tạo tiến độ ban đầu.
-func (s *ProgressStore) Init(novelName string, totalChapters int) error {
+func (s *ProgressStore) Init(totalChapters int) error {
 	return s.Save(&domain.Progress{
-		NovelName:     novelName,
 		Phase:         domain.PhaseInit,
 		TotalChapters: totalChapters,
 	})
 }
 
-// SetTotalChapters đặt tổng số chương.
+// SetTotalChapters cập nhật sức chứa dàn ý: chế độ không phân tầng là số chương chi tiết, chế độ phân tầng là ước lượng nội bộ.
 func (s *ProgressStore) SetTotalChapters(n int) error {
 	return s.io.WithWriteLock(func() error {
 		p, err := s.loadUnlocked()
@@ -64,25 +63,6 @@ func (s *ProgressStore) SetTotalChapters(n int) error {
 			p = &domain.Progress{}
 		}
 		p.TotalChapters = n
-		return s.saveUnlocked(p)
-	})
-}
-
-// SetNovelName đặt tên tác phẩm, giá trị rỗng sẽ bị bỏ qua.
-func (s *ProgressStore) SetNovelName(name string) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil
-	}
-	return s.io.WithWriteLock(func() error {
-		p, err := s.loadUnlocked()
-		if err != nil {
-			return err
-		}
-		if p == nil {
-			p = &domain.Progress{}
-		}
-		p.NovelName = name
 		return s.saveUnlocked(p)
 	})
 }
@@ -105,7 +85,30 @@ func (s *ProgressStore) UpdatePhase(phase domain.Phase) error {
 	})
 }
 
-// StartChapter đánh dấu một chương vào trạng thái đang viết. Chỉ IO thuần túy, không xác thực trạng thái.
+// AdvancePhase đẩy giai đoạn sáng tác ít nhất tới phase; nếu đã ở giai đoạn sau hơn thì giữ nguyên.
+// Dùng cho tạo phẩm theo giai đoạn có thể lưu lặp lại, tránh việc sửa tạo phẩm cũ bị coi là lùi giai đoạn.
+func (s *ProgressStore) AdvancePhase(phase domain.Phase) error {
+	return s.io.WithWriteLock(func() error {
+		p, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		if p == nil {
+			p = &domain.Progress{}
+		}
+		if domain.CanTransitionPhase(phase, p.Phase) {
+			return nil
+		}
+		if err := domain.ValidatePhaseTransition(p.Phase, phase); err != nil {
+			return err
+		}
+		p.Phase = phase
+		return s.saveUnlocked(p)
+	})
+}
+
+// StartChapter đánh dấu một chương vào trạng thái đang viết. Nó không được gánh việc chuyển giai đoạn; caller phải
+// để luồng foundation/import đẩy Progress sang writing một cách tường minh trước, tránh phái việc sai bỏ qua giai đoạn hoạch định.
 func (s *ProgressStore) StartChapter(chapter int) error {
 	if chapter <= 0 {
 		return fmt.Errorf("chapter must be > 0")
@@ -116,9 +119,11 @@ func (s *ProgressStore) StartChapter(chapter int) error {
 			return err
 		}
 		if p == nil {
-			p = &domain.Progress{}
+			return fmt.Errorf("progress chưa được khởi tạo: %w", errs.ErrToolPrecondition)
 		}
-		p.Phase = domain.PhaseWriting
+		if p.Phase != domain.PhaseWriting {
+			return fmt.Errorf("viết chương chỉ được phép ở giai đoạn writing (phase hiện tại=%s): %w", p.Phase, errs.ErrToolPrecondition)
+		}
 		if p.Flow != domain.FlowRewriting && p.Flow != domain.FlowPolishing {
 			p.Flow = domain.FlowWriting
 		}
@@ -131,13 +136,17 @@ func (s *ProgressStore) StartChapter(chapter int) error {
 	})
 }
 
-// IsChapterCompleted kiểm tra chương đã được nộp hoàn thành chưa.
-func (s *ProgressStore) IsChapterCompleted(chapter int) bool {
+// IsChapterCompleted kiểm tra chương đã được nộp hoàn thành chưa. Đọc thất bại phải trả lỗi tường minh, không được coi
+// progress hỏng là "chưa hoàn thành" rồi tiếp tục ghi đè chương.
+func (s *ProgressStore) IsChapterCompleted(chapter int) (bool, error) {
 	p, err := s.Load()
-	if err != nil || p == nil {
-		return false
+	if err != nil {
+		return false, err
 	}
-	return slices.Contains(p.CompletedChapters, chapter)
+	if p == nil {
+		return false, nil
+	}
+	return slices.Contains(p.CompletedChapters, chapter), nil
 }
 
 // MarkChapterComplete đánh dấu chương hoàn thành, cập nhật tiến độ theo cách nguyên tử.
@@ -244,6 +253,28 @@ func (s *ProgressStore) Reopen(chapters []int, reason string) error {
 	})
 }
 
+// ReopenContinue mở lại cuốn sách đã hoàn kết sang trạng thái viết tiếp: chỉ phase complete→writing, không vào hàng đợi làm lại,
+// không đặt ReopenedFromComplete (đó là ngữ nghĩa drain "làm lại xong hàng đợi thì tự hoàn kết lại theo cấu trúc cũ",
+// còn mở lại để viết tiếp chính là để mở rộng cấu trúc). Cùng với Reopen là lối miễn trừ của ràng buộc "chỉ tiến" của phaseOrder,
+// cùng được bảo vệ bởi điều kiện tiên quyết phase=complete; sau khi mở lại, định tuyến cuối tập phái architect viết tập tiếp.
+func (s *ProgressStore) ReopenContinue() error {
+	return s.io.WithWriteLock(func() error {
+		p, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		if p == nil {
+			return fmt.Errorf("progress chưa được khởi tạo: %w", errs.ErrToolPrecondition)
+		}
+		if p.Phase != domain.PhaseComplete {
+			return fmt.Errorf("mở lại chỉ áp dụng cho sách đã hoàn kết (phase hiện tại=%s): %w", p.Phase, errs.ErrToolPrecondition)
+		}
+		p.Phase = domain.PhaseWriting
+		p.ReopenCount++ // kiểm toán + bảo đảm digest progress khi hoàn kết lại khác lần trước (xem chú thích trường)
+		return s.saveUnlocked(p)
+	})
+}
+
 // ClearInProgress xóa trạng thái tiến độ trung gian.
 func (s *ProgressStore) ClearInProgress() error {
 	return s.io.WithWriteLock(func() error {
@@ -330,6 +361,56 @@ func (s *ProgressStore) SetPendingRewrites(chapters []int, reason string) error 
 	})
 }
 
+// ApplyReviewOutcome áp dụng nguyên tử trạng thái luồng do thẩm định sinh ra. Ngữ nghĩa thẩm định do tầng trên quyết định; Store chỉ
+// kiểm tra chuyển Flow và chương làm lại, nối thêm tác vụ chưa xong và bảo đảm Flow, PendingRewrites, RewriteReason không có trạng thái trung gian.
+func (s *ProgressStore) ApplyReviewOutcome(flow domain.FlowState, chapters []int, reason string) (*domain.Progress, error) {
+	var latest *domain.Progress
+	err := s.io.WithWriteLock(func() error {
+		p, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		if p == nil {
+			return fmt.Errorf("progress chưa được khởi tạo: %w", errs.ErrToolPrecondition)
+		}
+		if len(chapters) > 0 {
+			if flow == domain.FlowWriting {
+				return fmt.Errorf("danh sách chương làm lại không rỗng thì flow không được là writing: %w", errs.ErrToolConflict)
+			}
+			if err := domain.ValidateFlowTransition(p.Flow, flow); err != nil {
+				return err
+			}
+			// Thẩm định mới chỉ thêm yêu cầu, không có ngữ nghĩa huỷ tác vụ đã có. Giữ thứ tự hàng đợi,
+			// chương trùng do normalizePendingRewrites khử, ghi tạo phẩm thất bại thì phát lại an toàn.
+			normalized, err := normalizePendingRewrites(slices.Concat(p.PendingRewrites, chapters), p.CompletedChapters)
+			if err != nil {
+				return err
+			}
+			if len(p.PendingRewrites) > 0 && p.RewriteReason != "" {
+				if reason == "" || p.RewriteReason == reason || strings.HasSuffix(p.RewriteReason, "\n\n"+reason) {
+					reason = p.RewriteReason
+				} else {
+					reason = p.RewriteReason + "\n\n" + reason
+				}
+			}
+			p.PendingRewrites = normalized
+			p.RewriteReason = reason
+			p.Flow = flow
+		} else if len(p.PendingRewrites) == 0 {
+			if err := domain.ValidateFlowTransition(p.Flow, flow); err != nil {
+				return err
+			}
+			p.Flow = flow
+		}
+		if err := s.saveUnlocked(p); err != nil {
+			return err
+		}
+		latest = p
+		return nil
+	})
+	return latest, err
+}
+
 // ValidatePendingRewrites xác thực danh sách chương có thể vào hàng đợi làm lại, không thay đổi trạng thái.
 func (s *ProgressStore) ValidatePendingRewrites(chapters []int) error {
 	s.io.mu.RLock()
@@ -396,14 +477,18 @@ func (s *ProgressStore) ClearPendingRewrites() error {
 }
 
 // ValidateChapterWork xác thực chương hiện tại có được phép lên kế hoạch hoặc nộp không.
-// Trong luồng đánh bóng/viết lại, chỉ được phép xử lý các chương trong PendingRewrites.
+// Writer chỉ được làm việc ở giai đoạn writing; trong luồng đánh bóng/viết lại chỉ được xử lý các chương trong PendingRewrites.
+// Ràng buộc giai đoạn được canh thêm một lần ở ranh giới Store, tránh Arbiter phái việc sai đi vòng qua Router.
 func (s *ProgressStore) ValidateChapterWork(chapter int) error {
 	p, err := s.Load()
 	if err != nil {
 		return err
 	}
 	if p == nil {
-		return nil
+		return fmt.Errorf("progress chưa được khởi tạo: %w", errs.ErrToolPrecondition)
+	}
+	if p.Phase != domain.PhaseWriting {
+		return fmt.Errorf("viết chương chỉ được phép ở giai đoạn writing (phase hiện tại=%s): %w", p.Phase, errs.ErrToolPrecondition)
 	}
 	if p.Flow != domain.FlowRewriting && p.Flow != domain.FlowPolishing {
 		return nil

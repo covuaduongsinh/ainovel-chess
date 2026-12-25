@@ -7,34 +7,6 @@ import (
 	"github.com/voocel/ainovel-cli/internal/domain"
 )
 
-func TestStripChapterTitleHeader(t *testing.T) {
-	cases := []struct {
-		name  string
-		in    string
-		title string
-		want  string
-	}{
-		{"plain body untouched", "Hắn nhìn ra ngoài cửa sổ.", "Người về đêm mưa", "Hắn nhìn ra ngoài cửa sổ."},
-		{"strip h1 chapter header", "# 第 1 章  Người về đêm mưa\n\nHắn nhìn ra ngoài cửa sổ.", "Người về đêm mưa", "Hắn nhìn ra ngoài cửa sổ."},
-		{"strip h2 with chapter token", "## 第二章\n\nHắn nhìn ra ngoài cửa sổ.", "", "Hắn nhìn ra ngoài cửa sổ."},
-		{"keep body even if no header", "Câu đầu tiên của nội dung.\nCâu thứ hai.", "", "Câu đầu tiên của nội dung.\nCâu thứ hai."},
-		{"do not strip non-chapter heading", "# Lời mở đầu\nHắn nhìn ra ngoài cửa sổ.", "Phù sinh thôn biên", "# Lời mở đầu\nHắn nhìn ra ngoài cửa sổ."},
-		{"single line header only", "# 第 1 章", "", ""},
-		// writer viet ten chuong thuan tuy lam tieu de vao dong dau -> trung lap voi tieu de thong nhat cua trinh xuat, nen loai bo
-		{"strip h1 matching chapter title", "# Phù sinh thôn biên\n\nTrời chưa sáng.", "Phù sinh thôn biên", "Trời chưa sáng."},
-		// Dong dau h1 nhung noi dung khong bang tieu de chuong nay -> coi la noi dung, giu lai
-		{"keep h1 not matching title", "# Tiêu đề khác\nNội dung.", "Phù sinh thôn biên", "# Tiêu đề khác\nNội dung."},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := stripChapterTitleHeader(c.in, c.title)
-			if got != c.want {
-				t.Fatalf("stripChapterTitleHeader\nin   = %q\ntitle= %q\nwant = %q\ngot  = %q", c.in, c.title, c.want, got)
-			}
-		})
-	}
-}
-
 func TestBuildTitleIndex(t *testing.T) {
 	outline := []domain.OutlineEntry{
 		{Chapter: 1, Title: "Người về đêm mưa"},
@@ -57,7 +29,7 @@ func TestBuildLocations(t *testing.T) {
 	volumes := []domain.VolumeOutline{
 		{Index: 1, Title: "Khởi nguyên", Arcs: []domain.ArcOutline{
 			{Index: 1, Title: "Thiếu niên lần đầu xuất hiện", Chapters: []domain.OutlineEntry{{}, {}}}, // 2 chuong
-			{Index: 2, Title: "Thử thách tông môn", Chapters: []domain.OutlineEntry{{}}},              // 1 chuong
+			{Index: 2, Title: "Thử thách tông môn", Chapters: []domain.OutlineEntry{{}}},               // 1 chuong
 		}},
 		{Index: 2, Title: "Trỗi dậy", Arcs: []domain.ArcOutline{
 			{Index: 1, Title: "Trận đầu", Chapters: []domain.OutlineEntry{{}}},
@@ -88,7 +60,7 @@ func TestRenderTXT_TitleAndChapter(t *testing.T) {
 		chapterTitleIndex{1: "Người về đêm mưa", 2: "Bình minh"},
 		nil,
 		map[int]string{
-			1: "# 第 1 章 Người về đêm mưa\n\nHắn nhìn ra ngoài cửa sổ.",
+			1: "# Chương 1: Người về đêm mưa\n\nHắn nhìn ra ngoài cửa sổ.",
 			2: "Cô ấy mở cửa.",
 		},
 	)
@@ -102,7 +74,7 @@ func TestRenderTXT_TitleAndChapter(t *testing.T) {
 	if !strings.Contains(got, "Hắn nhìn ra ngoài cửa sổ.") {
 		t.Errorf("missing ch1 body")
 	}
-	if strings.Contains(got, "# 第 1 章") {
+	if strings.Contains(got, "# Chương 1") {
 		t.Errorf("body markdown header not stripped:\n%s", got)
 	}
 	if !strings.Contains(got, "Chuong 2  Bình minh") {
@@ -110,7 +82,7 @@ func TestRenderTXT_TitleAndChapter(t *testing.T) {
 	}
 }
 
-func TestRenderTXT_EmptyNovelNameNoTitleLine(t *testing.T) {
+func TestRenderTXT_EmptyBookTitleNoTitleLine(t *testing.T) {
 	got := renderTXT(
 		"",
 		[]int{1},
@@ -142,7 +114,7 @@ func TestRenderTXT_LayeredVolume(t *testing.T) {
 	if !strings.Contains(got, "Tap 1  Khởi nguyên") {
 		t.Errorf("missing volume header: %s", got)
 	}
-	if strings.Contains(got, "弧") {
+	if strings.Contains(got, "Cung") {
 		t.Errorf("arc divider should never appear: %s", got)
 	}
 	// Tieu de tap chi xuat hien mot lan truoc chuong dau

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/voocel/ainovel-cli/internal/store"
+	"github.com/voocel/ainovel-cli/internal/utils"
 )
 
 // buildStoryStateSummary tổng hợp một đoạn tóm tắt súc tích về hiện trạng câu chuyện, để trợ lý đồng sáng tác giai đoạn hiểu "đã viết được gì".
@@ -16,22 +17,40 @@ func buildStoryStateSummary(s *store.Store) string {
 		return ""
 	}
 	var b strings.Builder
-
-	if progress, _ := s.Progress.Load(); progress != nil {
-		if name := strings.TrimSpace(progress.NovelName); name != "" {
-			fmt.Fprintf(&b, "- Tên sách：《%s》\n", name)
+	var warnings []string
+	warn := func(scope string, err error) {
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("đọc %s thất bại: %v", scope, err))
 		}
+	}
+
+	if book, err := s.Book.Load(); book != nil {
+		fmt.Fprintf(&b, "- Tên sách：《%s》\n", book.Title)
+	} else {
+		warn("book", err)
+	}
+
+	if progress, err := s.Progress.Load(); progress != nil {
 		fmt.Fprintf(&b, "- Tiến độ：đã hoàn thành %d chương", len(progress.CompletedChapters))
-		if progress.TotalChapters > 0 {
+		if progress.Layered {
+			outline, outlineErr := s.Outline.LoadOutline()
+			if outlineErr != nil {
+				warn("outline", outlineErr)
+			} else if len(outline) > 0 {
+				fmt.Fprintf(&b, " / hiện đã chi tiết hóa %d chương（về sau hoạch định động theo cung）", len(outline))
+			}
+		} else if progress.TotalChapters > 0 {
 			fmt.Fprintf(&b, " / kế hoạch %d chương", progress.TotalChapters)
 		}
 		fmt.Fprintf(&b, "，khoảng %d chữ，chương tiếp theo là chương %d\n", progress.TotalWordCount, progress.NextChapter())
 		if progress.Layered && progress.CurrentVolume > 0 {
 			fmt.Fprintf(&b, "- Vị trí hiện tại：Tập %d Cung %d\n", progress.CurrentVolume, progress.CurrentArc)
 		}
+	} else {
+		warn("progress", err)
 	}
 
-	if compass, _ := s.Outline.LoadCompass(); compass != nil {
+	if compass, err := s.Outline.LoadCompass(); compass != nil {
 		if dir := strings.TrimSpace(compass.EndingDirection); dir != "" {
 			fmt.Fprintf(&b, "- Hướng kết thúc：%s\n", dir)
 		}
@@ -41,16 +60,20 @@ func buildStoryStateSummary(s *store.Store) string {
 		if len(compass.OpenThreads) > 0 {
 			fmt.Fprintf(&b, "- Mạch dài đang mở：%s\n", strings.Join(compass.OpenThreads, "；"))
 		}
+	} else {
+		warn("story_compass", err)
 	}
 
 	// Tóm tắt tập gần nhất, để trợ lý biết câu chuyện vừa đi đến đâu
-	if vols, _ := s.Summaries.LoadAllVolumeSummaries(); len(vols) > 0 {
+	if vols, err := s.Summaries.LoadAllVolumeSummaries(); len(vols) > 0 {
 		last := vols[len(vols)-1]
-		fmt.Fprintf(&b, "- Gần đây《%s》：%s\n", last.Title, truncate(last.Summary, 200))
+		fmt.Fprintf(&b, "- Gần đây《%s》：%s\n", last.Title, utils.TruncateRunes(last.Summary, 200))
+	} else {
+		warn("volume_summaries", err)
 	}
 
 	// Nhân vật chính (core/important), tối đa 8 người
-	if chars, _ := s.Characters.Load(); len(chars) > 0 {
+	if chars, err := s.Characters.Load(); len(chars) > 0 {
 		var names []string
 		for _, c := range chars {
 			if c.Tier == "secondary" || c.Tier == "decorative" {
@@ -68,18 +91,26 @@ func buildStoryStateSummary(s *store.Store) string {
 		if len(names) > 0 {
 			fmt.Fprintf(&b, "- Nhân vật chính：%s\n", strings.Join(names, "、"))
 		}
+	} else {
+		warn("characters", err)
 	}
 
 	// Phục bút chưa thu, tối đa 6 mục
-	if fs, _ := s.World.LoadActiveForeshadow(); len(fs) > 0 {
+	if fs, err := s.World.LoadActiveForeshadow(); len(fs) > 0 {
 		var items []string
 		for _, f := range fs {
-			items = append(items, truncate(f.Description, 40))
+			items = append(items, utils.TruncateRunes(f.Description, 40))
 			if len(items) >= 6 {
 				break
 			}
 		}
 		fmt.Fprintf(&b, "- Phục bút chưa thu：%s\n", strings.Join(items, "；"))
+	} else {
+		warn("foreshadow", err)
+	}
+
+	if len(warnings) > 0 {
+		fmt.Fprintf(&b, "- Cảnh báo dữ liệu：%s\n", strings.Join(warnings, "；"))
 	}
 
 	return strings.TrimSpace(b.String())

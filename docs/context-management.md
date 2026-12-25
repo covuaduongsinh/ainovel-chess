@@ -38,10 +38,10 @@ Quản lý ngữ cảnh hiện tại được chia thành bốn tầng:
 2. `internal/tools/novel_context`
    Phụ trách lắp ráp dữ liệu có cấu trúc từ project tiểu thuyết thành ngữ cảnh có thể dùng ở lượt hiện tại.
 
-3. `internal/orchestrator/store_summary_*`
+3. `internal/agents/ctxpack`
    Phụ trách nén nhanh dựa trên store chuyên dùng cho Writer.
 
-4. `internal/orchestrator/writer_restore.go`
+4. `internal/agents/ctxpack/restore.go`
    Phụ trách nối thêm một gói khôi phục sau `FullSummary`, đảm bảo Writer có thể tiếp tục viết.
 
 ### 2.2 Luồng dữ liệu
@@ -81,20 +81,23 @@ Tác dụng:
 
 ### 3.2 Đấu dây phía project
 
-- `internal/orchestrator/agents.go`
+- `internal/agents/build.go`
+- `internal/agents/context_manager.go`
+- `internal/agents/architect_context.go`
+- `internal/agents/editor_context.go`
 
 Tác dụng:
 
-- Lắp ráp `ContextManager` của Writer / Coordinator
-- Chèn thêm `StoreSummaryCompact` cho Writer
-- Cấu hình prompt `FullSummary` tùy chỉnh cho tiểu thuyết cho Writer
-- Cấu hình `writerRestorePack` cho Writer
+- `build.go` gắn cho Writer / Architect / Editor mỗi vai một `ContextManagerFactory`, mỗi lần chạy dựng lại theo cửa sổ của mô hình hiện tại
+- `context_manager.go` cung cấp `newContextManager` thống nhất, cùng `roleContextProfile` dùng chung cho Architect / Editor
+- `architect_context.go` / `editor_context.go` chỉ chứa prompt tóm tắt và tham số hồ sơ riêng của từng vai
+- Writer gắn thêm `StoreSummaryCompact` và restore pack, xem 3.3
 
 ### 3.3 Nén và khôi phục phía project
 
-- `internal/orchestrator/store_summary_strategy.go`
-- `internal/orchestrator/store_summary_builder.go`
-- `internal/orchestrator/writer_restore.go`
+- `internal/agents/ctxpack/strategy.go`
+- `internal/agents/ctxpack/builder.go`
+- `internal/agents/ctxpack/restore.go`
 
 Tác dụng:
 
@@ -126,19 +129,19 @@ Tác dụng:
 
 ### 3.6 Khả năng quan sát
 
-- `internal/orchestrator/run.go`
-- `internal/orchestrator/runtime.go`
+- `internal/agents/context_manager.go` (`contextRewriteCallback`)
 - `internal/entry/tui/panels.go`
+- `internal/entry/tui/layout.go`
 
 Tác dụng:
 
-- Ghi sự kiện viết lại ngữ cảnh
+- Cả ba vai dùng chung một callback viết lại, phân biệt bằng trường `agent`, ghi vào slog
 - Xuất tên chiến lược, thay đổi token, số tin nhắn được giữ lại
 - Để TUI có thể xem ngữ cảnh hiện tại là `projected` hay `compacted`
 
 ## 4. ContextManager được lắp ráp như thế nào
 
-Writer và Coordinator đều đi qua `newContextManager`, nhưng cấu hình khác nhau.
+Cả ba Worker đều đi qua `newContextManager`, được `ContextManagerFactory` của từng vai dựng lại mỗi lần chạy theo cửa sổ của mô hình hiện tại (đổi `/model` thì tự theo). Cấu hình của Writer viết thẳng trong `build.go`; Architect / Editor dùng chung `roleContextProfile`, chỉ khác prompt tóm tắt và số lần đọc được giữ lại.
 
 Tham số quan trọng hiện tại của `contextManagerConfig`:
 
@@ -146,46 +149,57 @@ Tham số quan trọng hiện tại của `contextManagerConfig`:
   Tổng cửa sổ ngữ cảnh của mô hình.
 
 - `ReserveTokens`
-  Token dự phòng cho đầu ra mô hình.
+  Phần dư giữ lại trước khi kích hoạt nén, được `bootstrap.CompactReserveTokens` tính thống nhất: 15% cửa sổ, không dưới 8000.
 
-- `KeepRecentTokens`
-  Ngân sách phần đuôi tin nhắn gần nhất được giữ lại khi nén.
+- `CommitProjected`
+  Kết quả nén có được commit thành đường cơ sở mới hay không. Cả ba vai đều là true, để các lượt sau không liên tục viết lại tiền tố request và làm vỡ prompt cache.
 
 - `ToolMicrocompact`
   Cấu hình siêu nén kết quả công cụ.
 
 - `ExtraStrategies`
-  Chiến lược nén thêm phía project. Hiện Writer dùng để gắn `StoreSummaryCompact`.
+  Chiến lược nén thêm phía project. Hiện chỉ Writer gắn `StoreSummaryCompact`.
 
 - `Summary`
-  Cấu hình của `FullSummary`, bao gồm prompt tùy chỉnh và hook post-summary.
+  Cấu hình của `FullSummary`, bao gồm prompt riêng cho từng vai và hook post-summary.
 
-Giá trị cấu hình thực tế hiện tại:
+Cấu hình thực tế hiện tại:
 
-| Tham số | Writer | Coordinator |
-|------|--------|-------------|
-| ReserveTokens | 16,384 | 32,000 |
-| KeepRecentTokens | 20,000 | 30,000 |
-| CommitOnProject | false | true |
-| IdleThreshold | 5min | không có |
-| ExtraStrategies | StoreSummaryCompact | không có |
-| Summary Prompt tùy chỉnh | Phiên bản tường thuật tiểu thuyết | Mặc định (phiên bản trợ lý code) |
+| Tham số | Writer | Architect | Editor |
+|------|--------|-----------|--------|
+| Phạm vi siêu nén | Mọi kết quả công cụ | Chỉ `novel_context` | Chỉ `novel_context` |
+| Siêu nén giữ lại gần nhất | 5 mục | 3 mục | 2 mục |
+| Ngưỡng dưới của siêu nén | 200 token | 200 token | 200 token |
+| ExtraStrategies | StoreSummaryCompact (giữ phần đuôi 20.000 token) | không | không |
+| Summary prompt | Bản tường thuật tiểu thuyết (ctxpack) | Bản điểm kiểm lập kế hoạch | Bản điểm kiểm xét duyệt |
+| PostSummaryHook | writerRestorePack | không | không |
 
-Ngưỡng kích hoạt nén = `ContextWindow - ReserveTokens`. Ví dụ cửa sổ 128K, Writer kích hoạt ở ~112K, Coordinator kích hoạt ở ~96K.
+Ngưỡng kích hoạt nén = `ContextWindow - ReserveTokens`. Ví dụ cửa sổ 200K thì kích hoạt ở 170K, cửa sổ 128K thì ở khoảng 109K.
 
-Thứ tự pipeline chiến lược hiện tại của Writer là:
+Điểm cắt được căn theo nhóm công cụ trọn vẹn (`agentcore/context.FindCutPoint`): khi token đếm ngược rơi vào kết quả công cụ thì lùi về lời gọi assistant phát ra nó, giữ cả nhóm ở phần đuôi. Một lần chạy của Worker chỉ có một tin nhắn nhiệm vụ, còn lại toàn là nhóm công cụ; logic cũ "tìm ranh giới user về phía trước" trong hình thái này sẽ đi đến tận cuối rồi bỏ cuộc, nghĩa là không bao giờ nén.
+
+Thứ tự pipeline chiến lược hiện tại:
+
+Writer:
 
 1. `ToolResultMicrocompact`
-2. `LightTrim`
-3. `StoreSummaryCompact`
-4. `FullSummary`
+2. `StoreSummaryCompact`
+3. `FullSummary`
+
+Architect / Editor:
+
+1. `ToolResultMicrocompact`
+2. `FullSummary`
 
 Thứ tự này có ý nghĩa rõ ràng:
 
 - Dùng cách rẻ nhất để dọn nhiễu công cụ trước
-- Cắt bỏ khối văn bản quá dài
-- Nếu dữ liệu store đủ, trực tiếp thực hiện nén có cấu trúc không tốn LLM
+- Với Writer, nếu dữ liệu store đủ thì trực tiếp nén có cấu trúc không tốn LLM
 - Cuối cùng mới quay lại tóm tắt LLM
+
+Architect / Editor chỉ dọn các kết quả đọc `novel_context` cũ: những dữ liệu này đều nằm trong store, cần thì đọc lại được. Còn kết quả của các công cụ ghi như `save_*` và chính văn chương từ `read_chapter` là sự kiện và bằng chứng của nhiệm vụ hiện tại, không siêu nén, chỉ đi vào tóm tắt ở bước `FullSummary` cuối.
+
+Bản thân công cụ `novel_context` không cắt phân vùng theo ngân sách byte cố định: nó chỉ chọn lọc ngữ nghĩa theo nhiệm vụ (tập trung vào cung, cửa sổ gần nhất, phục bút đang hoạt động), dung lượng do từng Worker quản lý theo cửa sổ thực của mô hình. Một giới hạn ở tầng công cụ mà vượt là báo lỗi thì người dùng không làm được gì, còn cửa sổ là thứ người dùng khai báo được trong cấu hình.
 
 ## 5. Tác dụng của mỗi chiến lược
 
@@ -205,19 +219,17 @@ Giá trị:
 - Nội dung trả về của công cụ thường có khối lượng lớn, mật độ thông tin thấp
 - Nhiều kết quả công cụ cũ chỉ là "nhiễu quá trình", không phải ký ức tiểu thuyết
 
-Đặc điểm cấu hình Writer hiện tại:
+Đặc điểm cấu hình hiện tại:
 
-- Đặt `IdleThreshold = 5m`
-
-Điều này có nghĩa:
-
-- Nếu tin nhắn assistant gần nhất đã nhàn rỗi hơn ngưỡng
-- Sẽ tích cực hơn trong việc giảm số lượng kết quả công cụ cũ được giữ lại
+- Writer áp dụng cho mọi kết quả công cụ, giữ lại 5 mục gần nhất
+- Architect / Editor chỉ áp dụng cho `novel_context`, lần lượt giữ 3 và 2 mục gần nhất; đọc lặp với cùng tham số chỉ bảo vệ lần mới nhất
+- Kết quả nhỏ dưới 200 token không dọn, chúng thường là ghi chép duy nhất của một lần chuyển trạng thái
 
 Phạm vi áp dụng:
 
-- Nhiều lượt `novel_context`
-- Sau nhiều lượt công cụ read / check / draft
+- Writer sau nhiều lượt công cụ read / check / draft
+- Architect truyện dài đọc tập trung `novel_context` nhiều lần theo tập/cung
+- Editor khi duyệt một dải chương thì đọc `novel_context` từng chương
 
 ### 5.2 LightTrim
 
@@ -240,12 +252,14 @@ Phạm vi áp dụng:
 
 - Một tin nhắn đơn quá dài, nhưng chưa cần làm summary toàn bộ lịch sử
 
+Trạng thái hiện tại: agentcore có cung cấp, nhưng dự án này chưa đấu vào pipeline của Worker nào. Nó bỏ qua vài tin nhắn gần nhất, và cắt cứng đầu đuôi của khối văn bản; dùng trên kết quả JSON như `novel_context` sẽ phá cấu trúc, siêu nén xóa nguyên mục rồi đọc lại phù hợp hơn.
+
 ### 5.3 StoreSummaryCompact
 
 Vị trí triển khai:
 
-- `internal/orchestrator/store_summary_strategy.go`
-- `internal/orchestrator/store_summary_builder.go`
+- `internal/agents/ctxpack/strategy.go`
+- `internal/agents/ctxpack/builder.go`
 
 Tác dụng:
 
@@ -254,6 +268,8 @@ Tác dụng:
 - Không gọi LLM
 
 Đây không phải tóm tắt hội thoại, mà là "thay thế ký ức có cấu trúc".
+
+“Nhiệm vụ hiện tại” là một mục cố định trong mọi định dạng tóm tắt của Writer: cả tóm tắt từ store lẫn tóm tắt LLM (`WriterSummaryPrompt`) đều mang theo, lần nén đầu lấy từ tin nhắn user đầu tiên, sau đó phân tích lại từ bản tóm tắt trước theo tiêu đề kế tiếp, hai loại tóm tắt xuất hiện xen kẽ cũng không mất. Store chỉ có sự kiện tiểu thuyết, không có nhiệm vụ lần này; không làm vậy sẽ xảy ra chuyện “biết trạng thái truyện mà quên lần này phải làm gì”.
 
 Dữ liệu cốt lõi hiện tại được giữ lại bao gồm:
 
@@ -285,7 +301,7 @@ Giá trị:
 Tại sao chỉ dùng cho Writer:
 
 - Đây là chiến lược nghiệp vụ tiểu thuyết, không phải chiến lược framework chung
-- Chế độ ngữ cảnh của Coordinator / Editor khác nhau
+- Nó được xây quanh trạng thái làm việc khi viết chương (kế hoạch chương, dàn ý hiện tại, vấn đề chờ sửa); Architect / Editor là kiểu một nhiệm vụ, đọc nhiều lần, kết quả `novel_context` cũ xóa đi rồi đọc lại là được, không cần dùng store thay lịch sử
 - Xác thực trước trên Writer nơi cần ký ức sáng tác liên tục nhất là hợp lý nhất
 
 ### 5.4 FullSummary
@@ -305,6 +321,7 @@ Tác dụng:
 
 - Writer dùng prompt tóm tắt tùy chỉnh
 - Nội dung tóm tắt yêu cầu rõ ràng giữ lại:
+  - Nhiệm vụ hiện tại (nguyên văn)
   - Tiến độ hiện tại
   - Trạng thái tức thì của nhân vật
   - Phục bút và manh mối đang hoạt động
@@ -313,6 +330,13 @@ Tác dụng:
   - Quyết định quan trọng
   - Bước tiếp theo
   - Ngữ cảnh quan trọng
+
+Architect / Editor mỗi vai có một bộ prompt kiểu điểm kiểm (`architect_context.go` / `editor_context.go`):
+
+- Tóm tắt của Architect giữ lại: nhiệm vụ hiện tại, ràng buộc cứng, sự kiện đã xác nhận, quyết định lập kế hoạch, việc chờ xử lý, bước tiếp theo; và yêu cầu phân biệt kết quả đã ghi đĩa với đề xuất chưa lưu
+- Tóm tắt của Editor giữ lại: nhiệm vụ hiện tại, ràng buộc ủy quyền và nghiệm thu, bằng chứng đã đọc (theo số chương), phát hiện hiện tại, tiến độ công cụ, bước tiếp theo; và cấm tuyên bố đã đọc chương chưa đọc
+
+Cả hai không gắn restore pack: sau khi nén mô hình có thể gọi lại `novel_context` / `read_chapter` để lấy sự kiện và nguyên văn. Cái giá là trong nhiệm vụ dài như tóm tắt cả tập, trích dẫn nguyên văn các chương đầu của Editor đi qua một lần tóm tắt, độ chính xác thấp hơn trích trực tiếp.
 
 Giá trị:
 
@@ -368,7 +392,7 @@ Phạm vi ảnh hưởng:
 - `EstimateTokens` (một tin nhắn đơn)
 - `EstimateTotal` (danh sách tin nhắn)
 - `EstimateContextTokens` (ước tính hỗn hợp: LLM báo cáo Usage + ước tính tin nhắn đuôi)
-- Cắt ngân sách trong `store_summary_builder.go`
+- Cắt ngân sách trong `ctxpack/builder.go`
 
 Lưu ý: args của ToolCall là JSON (chủ yếu ASCII), vẫn dùng `bytes/4`, không bị ảnh hưởng điều chỉnh CJK.
 
@@ -392,7 +416,7 @@ Trách nhiệm:
 
 Vị trí triển khai:
 
-- `internal/orchestrator/writer_restore.go`
+- `internal/agents/ctxpack/restore.go`
 
 Trách nhiệm:
 
@@ -411,7 +435,7 @@ Tại sao cả hai đều cần:
 - `FullSummary` dù làm tốt đến đâu cũng có thể bỏ sót thông tin chính xác trong store
 - Nên restore pack là lớp bảo hiểm cuối cùng
 
-Hiện nay cả hai đã dùng chung `store_summary_builder.go`, tránh sai lệch khẩu kính.
+Hiện nay cả hai đã dùng chung `ctxpack/builder.go`, tránh sai lệch khẩu kính.
 
 ## 7. Tác dụng của novel_context
 
@@ -448,6 +472,14 @@ Giá trị:
 
 - Nó quyết định ngữ cảnh tiểu thuyết có cấu trúc thực sự "đưa cho mô hình" mỗi lượt
 - `StoreSummaryCompact` không gọi nó trực tiếp, nhưng dùng chung nguồn dữ liệu và tư duy lắp ráp tương tự
+
+Ngữ cảnh chương của sách phân tầng lấy vị trí đại cương của `chapter=N` làm chuẩn, không được lấy `Progress.CurrentVolume/CurrentArc` của toàn sách
+thay cho vị trí chương đích; khi làm lại sau khi hoàn thành thì hai thứ thường khác nhau. Snapshot nhân vật chỉ dùng bản gần nhất của cung đã kết thúc trước chương đích,
+không có snapshot lịch sử thì quay về thiết lập nhân vật ban đầu. Tóm tắt tập chỉ gồm các tập trước tập đích, tóm tắt cung chỉ gồm các cung trước cung đích.
+
+Quy tắc văn phong chỉ được kế thừa khi cung nguồn sớm hơn cung đích. Dự án cũ chỉ lưu một bản quy tắc mới nhất; nếu nguồn của nó là cung đích,
+cung tương lai hoặc không rõ nguồn thì không coi đó là quy tắc hiện hành, mà trích neo phong cách và tham chiếu đối thoại từ chính văn đã commit trước chương đích;
+chương đầu không có phần trước thì lược các tham chiếu này. Tóm tắt nén và gói khôi phục cũng tuân theo ranh giới của chương đích; thống kê văn phong cấp toàn sách vẫn dùng để chỉnh tổng thể.
 
 ## 8. ContextProfile và MemoryPolicy
 
@@ -531,9 +563,9 @@ Giá trị:
 
 Vị trí triển khai:
 
-- `internal/orchestrator/run.go`
+- `internal/agents/context_manager.go`
 
-Mỗi lần viết lại ngữ cảnh sẽ xuất ra qua `contextRewriteCallback`:
+Mỗi lần viết lại ngữ cảnh đều được `contextRewriteCallback` ghi vào slog, trường `agent` là `writer` / `architect` / `editor`, các trường còn lại:
 
 - `reason`
 - `strategy`
@@ -596,13 +628,13 @@ Giá trị:
 Xem trước:
 
 - `novel_context` có ổn định chèn `chapter_plan` không
-- `store_summary_builder.go` có lấy được `chapterPlan` không
+- `ctxpack/builder.go` có lấy được `chapterPlan` không
 - `writerRestorePack` có được làm mới không
 
 Tệp trọng tâm:
 
 - `internal/tools/novel_context_builders.go`
-- `internal/orchestrator/store_summary_builder.go`
+- `internal/agents/ctxpack/builder.go`
 - `internal/orchestrator/session.go`
 
 #### Tình huống 2: Mất trạng thái nhân vật/phục bút sau khi nén
@@ -611,7 +643,7 @@ Xem trước:
 
 - `LoadLatestSnapshots`
 - `LoadActiveForeshadow`
-- `store_summary_builder.go`
+- `ctxpack/builder.go`
 - Writer summary prompt có bị ghi đè không
 
 #### Tình huống 3: Nén thường xuyên nhưng luôn không trúng store_summary
@@ -636,7 +668,13 @@ Xem trước:
 Xem trước:
 
 - `ToolResultMicrocompact` có trúng không
-- `IdleThreshold` có có hiệu lực không
+- sự kiện viết lại ngữ cảnh `agent=writer|architect|editor` trong slog, `strategy` là `tool_result_microcompact` hay `full_summary`
+
+#### Tình huống 6: Chỉ một lần `novel_context` đã làm tràn cửa sổ
+
+Xem trước:
+
+- nguồn cửa sổ ngữ cảnh của vai đó trong log khởi động. Mô hình chưa đăng ký dưới proxy tùy chỉnh sẽ lùi về 200K; mô hình có cửa sổ thực nhỏ hơn phải ghi giá trị thật tại `providers.<name>.models[].context_window` thì nén mới kích hoạt theo cửa sổ thật
 
 ## 11. Đánh đổi trong triển khai hiện tại
 
@@ -653,6 +691,7 @@ Xem trước:
 2. Chương đầu tiên không trúng store-based compact
 3. Khi dữ liệu store không đủ vẫn rơi xuống `FullSummary`
 4. `writerRestorePack` là bù đắp nối thêm, không thay thế `FullSummary`
+5. Architect / Editor chỉ có siêu nén cộng `FullSummary`, không có store-based compact và restore pack
 
 Những giới hạn này không phải khuyết điểm, mà là ranh giới được đặt ra ở giai đoạn hiện tại để kiểm soát độ phức tạp.
 
@@ -665,5 +704,5 @@ Quản lý ngữ cảnh của dự án này không đơn giản là "nén hội 
 Nếu bạn sau này muốn sửa hệ thống này, hãy ưu tiên giữ vững ba điều sau:
 
 1. Đừng để ký ức quan trọng của Writer lại chỉ phụ thuộc vào lịch sử trò chuyện.
-2. Đừng để `store_summary` và `writer_restore` sai lệch khẩu kính.
+2. Đừng để strategy và restore của `ctxpack` lệch khẩu kính.
 3. Khi gặp vấn đề liên tục, hãy kiểm tra artifact có cấu trúc có vào ngữ cảnh không trước, rồi mới quyết định có sửa prompt không.

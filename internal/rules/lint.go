@@ -10,11 +10,12 @@ import (
 //
 // Hiện tại ba loại (đều từ lỗi thực chứng của bản chạy dài):
 //   - markdown_residue: nội dung còn sót ** in đậm, dòng tiêu đề # ngoài dòng đầu (khi xuất txt sẽ lộ ký hiệu)
-//   - non_cjk_fragments: đoạn ký tự Latin liên tiếp (mô hình trộn ngôn ngữ, ví dụ nội dung tiếng Việt lẫn "pattern")
+//   - foreign_script_fragments: chữ Hán/Kana/Hangul/Cyrillic lẫn trong văn tiếng Việt (mô hình trộn ngôn ngữ).
+//     Bản gốc bắt đoạn Latin lẫn trong văn tiếng Trung; với bản Việt hoá thì chữ Latin là nội dung bình thường.
 func Lint(text string) []Violation {
 	var vs []Violation
 	vs = appendMarkdownResidue(vs, text)
-	vs = appendNonCJKFragments(vs, text)
+	vs = appendForeignScriptFragments(vs, text)
 	return vs
 }
 
@@ -52,12 +53,12 @@ func appendMarkdownResidue(vs []Violation, text string) []Violation {
 	return vs
 }
 
-var latinFragmentRe = regexp.MustCompile(`[A-Za-z]{2,}`)
+var foreignScriptRe = regexp.MustCompile(`[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\p{Cyrillic}]+`)
 
-// appendNonCJKFragments báo cáo tổng số lần và ví dụ không trùng lặp của các đoạn ký tự Latin.
-// Tiếng Anh hợp lệ trong đề tài hiện đại (tên thương hiệu/viết tắt) cũng bị khớp — sự thật mức warning, do thẩm định phán quyết theo đề tài.
-func appendNonCJKFragments(vs []Violation, text string) []Violation {
-	matches := latinFragmentRe.FindAllString(text, -1)
+// appendForeignScriptFragments báo cáo tổng số lần và ví dụ không trùng lặp của các đoạn chữ viết ngoại lai.
+// Trích dẫn cố ý trong đề tài cũng bị khớp — sự thật mức warning, do thẩm định phán quyết theo đề tài.
+func appendForeignScriptFragments(vs []Violation, text string) []Violation {
+	matches := foreignScriptRe.FindAllString(text, -1)
 	if len(matches) == 0 {
 		return vs
 	}
@@ -73,7 +74,7 @@ func appendNonCJKFragments(vs []Violation, text string) []Violation {
 		}
 	}
 	return append(vs, Violation{
-		Rule:     "non_cjk_fragments",
+		Rule:     "foreign_script_fragments",
 		Target:   strings.Join(examples, "、"),
 		Actual:   len(matches),
 		Severity: SeverityWarning,

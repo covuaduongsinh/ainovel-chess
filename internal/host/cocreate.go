@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -25,9 +26,8 @@ Bản nháp lệnh sáng tác đầy đủ hiện tại, dùng Markdown: bắt �
 </draft>
 ` + coCreateProtocolTail
 
-// Đồng sáng tác giai đoạn: tiểu thuyết đã viết được một phần, lên kế hoạch hướng đi "giai đoạn tiếp theo". Bên gọi cần
-// nối tóm tắt trạng thái câu chuyện hiện tại vào sau prompt này (đoạn "## Trạng thái câu chuyện hiện tại"),
-// để mô hình lên kế hoạch dựa trên nội dung đã viết.
+// Đồng sáng tác giai đoạn: tiểu thuyết đã viết được một phần, lên kế hoạch hướng đi "giai đoạn tiếp theo". Bên gọi cần nối tóm tắt trạng thái
+// vào sau prompt này (đoạn "## Trạng thái câu chuyện hiện tại"), để mô hình lên kế hoạch dựa trên nội dung đã viết.
 const stageCoCreateSystemPrompt = `Bạn là trợ lý "đồng sáng tác giai đoạn" của tiểu thuyết. Cuốn tiểu thuyết này đã viết được một phần (xem tiến độ ở phần "Trạng thái câu chuyện hiện tại" bên dưới). Người dùng tạm dừng lại, muốn cùng bạn lên kế hoạch hướng đi "giai đoạn tiếp theo" rồi tiếp tục sáng tác.
 
 Nhiệm vụ của bạn không phải tiếp tục viết chính văn, mà là thông qua nhiều vòng hội thoại ngắn giúp người dùng nghĩ rõ đoạn sau (vài chương tới / cung tiếp theo / tập tiếp theo) sẽ đi theo hướng nào, đồng thời liên tục tổng hợp ra một "brief hướng đi tiếp theo" để engine sáng tác dựa vào tiếp tục.
@@ -90,8 +90,6 @@ func coCreateStream(ctx context.Context, models *bootstrap.ModelSet, sessions *s
 	}
 
 	model := models.ForRole("thinking")
-	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel()
 
 	msgs := []agentcore.Message{agentcore.SystemMsg(sysPrompt)}
 	for _, item := range history {
@@ -116,7 +114,7 @@ func coCreateStream(ctx context.Context, models *bootstrap.ModelSet, sessions *s
 		if sessions == nil {
 			return
 		}
-		_ = sessions.LogCoCreate(coCreateLogEntry{
+		if logErr := sessions.LogCoCreate(coCreateLogEntry{
 			Time:         time.Now(),
 			DurationMS:   time.Since(start).Milliseconds(),
 			InputHistory: history,
@@ -128,10 +126,14 @@ func coCreateStream(ctx context.Context, models *bootstrap.ModelSet, sessions *s
 			ParsedReady:  reply.Ready,
 			ParsedSugs:   reply.Suggestions,
 			Error:        errString(err),
-		})
+		}); logErr != nil {
+			slog.Warn("Ghi log phiên đồng sáng tác thất bại", "module", "cocreate", "err", logErr)
+		}
 	}()
 
-	streamCh, err := model.GenerateStream(ctx, msgs, nil, agentcore.WithMaxTokens(2048))
+	// Không đặt thêm trần đầu ra: token suy nghĩ và câu trả lời dùng chung max_tokens, siết lại sẽ khiến mô hình suy luận
+	// tiêu hết hạn mức vào suy nghĩ, câu trả lời rỗng hoặc bị cắt cụt.
+	streamCh, err := model.GenerateStream(ctx, msgs, nil)
 	if err != nil {
 		return CoCreateReply{}, fmt.Errorf("cocreate generate: %w", err)
 	}
@@ -162,17 +164,7 @@ func coCreateStream(ctx context.Context, models *bootstrap.ModelSet, sessions *s
 		}
 	}
 
-	// Fallback channel: mô hình kiểu suy nghĩ (R1/GLM-Z1/QwQ, v.v.) đôi khi viết toàn bộ câu trả lời vào
-	// reasoning_content rồi không chuyển sang kênh final answer, khiến raw rỗng nhưng thinking chứa
-	// đủ bốn đoạn. Thực nghiệm trong meta/sessions/cocreate.jsonl — dùng trực tiếp thinking như raw để parse,
-	// tầng giao thức đã có xử lý hạ cấp (khi không có marker [REPLY] thì cả đoạn làm reply), sau khi cứu vãn trải nghiệm UI không khác gì.
-	rawText := raw.String()
-	if strings.TrimSpace(rawText) == "" {
-		if t := strings.TrimSpace(thinking.String()); t != "" {
-			rawText = t
-		}
-	}
-	reply, err = parseCoCreateResponse(rawText)
+	reply, err = parseCoCreateResponse(raw.String())
 	return reply, err
 }
 

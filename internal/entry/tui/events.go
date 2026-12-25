@@ -2,14 +2,19 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/voocel/ainovel-cli/internal/bootstrap"
 	"github.com/voocel/ainovel-cli/internal/diag"
-	"github.com/voocel/ainovel-cli/internal/domain"
-	"github.com/voocel/ainovel-cli/internal/entry/startup"
 	"github.com/voocel/ainovel-cli/internal/host"
 	"github.com/voocel/ainovel-cli/internal/store"
+	buildversion "github.com/voocel/ainovel-cli/internal/version"
 )
 
 // Kiểu thông điệp
@@ -19,17 +24,18 @@ type (
 	doneMsg        struct{ complete bool } // complete=true toàn bộ sách hoàn thành, false dừng do lỗi
 	abortResultMsg struct{ stopped bool }
 	bootstrapMsg   struct {
-		replay  []domain.RuntimeQueueItem
-		resumed bool
-		err     error
+		existing  bool // đã có tác phẩm; dù khôi phục thành công hay không cũng phải vào bàn làm việc
+		resumed   bool
+		completed bool // thư mục là sách đã hoàn thành: đáp xuống bàn làm việc trạng thái hoàn thành, không về trang chào
+		err       error
 	}
 	reportLoadedMsg struct {
 		reqID      int
 		report     diag.Report
 		exportPath string // đường dẫn tuyệt đối file chẩn đoán đã ẩn danh; rỗng = xuất thất bại
+		exportErr  error
 		finishedAt time.Time
 	}
-	askUserMsg       askUserRequest
 	startResultMsg   struct{ err error }
 	cocreateDeltaMsg struct {
 		reqID int
@@ -46,18 +52,70 @@ type (
 		reply host.CoCreateReply
 		err   error
 	}
-	steerResultMsg     struct{}
-	continueResultMsg  struct{ err error }
-	spinnerTickMsg     time.Time
-	toolSpinnerTickMsg time.Time // tick độc lập của spinner công cụ luồng sự kiện (nhanh hơn, độc lập với thanh đầu/ngôi sao)
-	cursorTickMsg      time.Time // tick độc lập của con trỏ stream
-	streamDeltaMsg     string    // delta token stream
-	streamClearMsg     struct{}  // xóa buffer stream (bắt đầu tin nhắn mới)
-	streamFlushTickMsg struct{}  // làm mới panel stream 60fps với giới hạn tốc độ (hợp nhất delta cấp token)
-	quitResetMsg       struct{}  // đặt lại timeout Ctrl+C kép
+	steerResultMsg      struct{ err error }
+	continueResultMsg   struct{ err error }
+	spinnerTickMsg      time.Time
+	eventSpinnerTickMsg time.Time // tick spinner của sự kiện đang tiến hành trong luồng sự kiện (nhanh hơn, độc lập với thanh đầu/ngôi sao)
+	streamDeltaMsg      string    // delta token stream
+	streamClearMsg      struct{}  // xóa buffer stream (bắt đầu tin nhắn mới)
+	streamFlushTickMsg  struct{}  // giới hạn tốc độ làm mới stream (chỉ lên lịch khi có dữ liệu chờ làm mới)
+	quitResetMsg        struct{}  // đặt lại timeout Ctrl+C kép
+	updateCheckMsg      struct {
+		result *buildversion.CheckResult
+		err    error
+	}
 )
 
 // --- Hàm Cmd ---
+
+// checkForUpdate chạy nền hỏi phiên bản mới ở upstream (timeout 5s, giới hạn tần suất bằng cache 24h). Lỗi trả về theo thông điệp,
+// Update ghi log nhưng không làm phiền giao diện người dùng.
+func checkForUpdate(currentVersion string) tea.Cmd {
+	return func() tea.Msg {
+		configDir := bootstrap.DefaultConfigDir()
+		if configDir == "" {
+			return updateCheckMsg{err: fmt.Errorf("không xác định được thư mục cache kiểm tra cập nhật")}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res, err := buildversion.CheckUpdate(ctx, buildversion.CheckOptions{
+			CurrentVersion: currentVersion,
+			CachePath:      filepath.Join(configDir, "update-check.json"),
+		})
+		return updateCheckMsg{result: res, err: err}
+	}
+}
+
+// updateNotesPreviewWidth là chiều rộng tóm tắt một dòng dùng chung cho trang chào và luồng sự kiện. Văn bản release từ xa
+// không đưa thẳng vào terminal: trước hết bỏ ANSI/ký tự điều khiển, rồi cắt tường minh, tránh chuỗi điều khiển terminal và dòng quá dài.
+const updateNotesPreviewWidth = 56
+
+func formatUpdateNotice(result *buildversion.CheckResult) string {
+	notice := fmt.Sprintf("Đã có phiên bản mới %s", result.Latest)
+	if preview := updateNotesPreview(result.Notes); preview != "" {
+		notice += " · " + preview
+	}
+	return notice + " · chạy ainovel-cli update để nâng cấp"
+}
+
+func updateNotesPreview(notes string) string {
+	plain := ansi.Strip(notes)
+	plain = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, plain)
+	for _, rawLine := range strings.Split(plain, "\n") {
+		line := strings.TrimSpace(rawLine)
+		line = strings.TrimSpace(strings.TrimLeft(line, "#>*-"))
+		line = strings.Join(strings.Fields(line), " ")
+		if line != "" {
+			return truncate(line, updateNotesPreviewWidth)
+		}
+	}
+	return ""
+}
 
 func listenEvents(rt *host.Host) tea.Cmd {
 	return func() tea.Msg {
@@ -94,28 +152,49 @@ func fetchSnapshot(rt *host.Host) tea.Cmd {
 
 func bootstrapRuntime(rt *host.Host) tea.Cmd {
 	return func() tea.Msg {
-		replay, err := rt.ReplayQueue(0)
-		if err != nil {
-			return bootstrapMsg{err: err}
+		snapshot := rt.Snapshot()
+		msg := bootstrapMsg{
+			existing:  snapshot.Phase != "" || snapshot.BookTitle != "",
+			completed: snapshot.Phase == "complete",
 		}
 		label, err := rt.Resume()
 		if err != nil {
-			return bootstrapMsg{replay: replay, err: err}
+			msg.err = err
+			return msg
 		}
-		if label == "" && len(replay) == 0 {
+		if label == "" {
+			if msg.existing {
+				return msg
+			}
 			return nil
 		}
-		return bootstrapMsg{replay: replay, resumed: label != ""}
+		msg.resumed = true
+		return msg
 	}
 }
 
-func startRuntime(rt *host.Host, plan startup.Plan) tea.Cmd {
+// resumeBook chạy bù một lần cổng khôi phục trong phiên (Resume của bootstrap chỉ chạy một lần lúc khởi động):
+// đóng panel sau khi nhập xong, hay /reopen mở lại đều nhờ nó đáp về bàn sáng tác. Không phát lại hàng đợi sự kiện — sự kiện của phiên này
+// đã được listenEvents thường trực hiển thị, phát lại sẽ lặp. Can thiệp đang chờ (như hướng viết tiếp do /reopen ghi nhận)
+// được Resume đưa qua Arbiter phân xử trước rồi mới chạy tiếp engine.
+func resumeBook(rt *host.Host) tea.Cmd {
+	return func() tea.Msg {
+		snapshot := rt.Snapshot()
+		label, err := rt.Resume()
+		return bootstrapMsg{
+			existing: snapshot.Phase != "" || snapshot.BookTitle != "", completed: snapshot.Phase == "complete",
+			resumed: label != "", err: err,
+		}
+	}
+}
+
+func startRuntime(rt *host.Host, prompt string) tea.Cmd {
 	return func() tea.Msg {
 		// Phía khởi động tạo xác định snapshot quy tắc người dùng cho cuốn sách này (chuẩn hóa bằng prompt gốc), phải trước StartPrepared.
-		if err := rt.PrepareUserRules(context.Background(), plan.RawPrompt); err != nil {
+		if err := rt.PrepareUserRules(context.Background(), prompt); err != nil {
 			return startResultMsg{err: err}
 		}
-		err := rt.StartPrepared(plan.StartPrompt)
+		err := rt.StartPrepared(prompt)
 		return startResultMsg{err: err}
 	}
 }
@@ -183,8 +262,7 @@ func listenCoCreateDone(state *cocreateState) tea.Cmd {
 
 func steerRuntime(rt *host.Host, text string) tea.Cmd {
 	return func() tea.Msg {
-		rt.Steer(text)
-		return steerResultMsg{}
+		return steerResultMsg{err: rt.Steer(text)}
 	}
 }
 
@@ -224,11 +302,12 @@ func loadReport(dir string, reqID int) tea.Cmd {
 		// Diagnose = chẩn đoán sáng tác + phát hiện runtime, Finding của runtime cũng vào báo cáo trên màn hình.
 		rep, rc := diag.Diagnose(s)
 		// Tái sử dụng rep+rc để ghi file chẩn đoán đã ẩn danh (xuất thất bại không ảnh hưởng báo cáo trên màn hình).
-		exportPath, _ := diag.WriteExport(s, rep, rc)
+		exportPath, exportErr := diag.WriteExport(s, rep, rc)
 		return reportLoadedMsg{
 			reqID:      reqID,
 			report:     rep,
 			exportPath: exportPath,
+			exportErr:  exportErr,
 			finishedAt: time.Now(),
 		}
 	}
@@ -240,22 +319,15 @@ func tickSpinner() tea.Cmd {
 	})
 }
 
-// tickToolSpinner điều khiển spinner của dòng "đang tiến hành" trong luồng sự kiện. Độc lập với tickSpinner, nhịp nhanh hơn (150ms).
-func tickToolSpinner() tea.Cmd {
+// tickEventSpinner điều khiển spinner của dòng "đang tiến hành" trong luồng sự kiện. Độc lập với tickSpinner, nhịp nhanh hơn (150ms).
+func tickEventSpinner() tea.Cmd {
 	return tea.Tick(150*time.Millisecond, func(t time.Time) tea.Msg {
-		return toolSpinnerTickMsg(t)
+		return eventSpinnerTickMsg(t)
 	})
 }
 
-func tickCursor() tea.Cmd {
-	return tea.Tick(120*time.Millisecond, func(t time.Time) tea.Msg {
-		return cursorTickMsg(t)
-	})
-}
-
-// tickStreamFlush điều khiển làm mới panel stream có giới hạn tốc độ. streamDelta không còn tái render ngay mỗi token,
-// mà đánh dấu dirty; tick này kiểm tra và hợp nhất làm mới mỗi 16ms (~60fps), nén "hàng chục lần tái render đầy đủ mỗi giây"
-// trong giai đoạn LLM stream tốc độ cao xuống giới hạn 60 lần.
+// tickStreamFlush gộp các delta stream trong một cửa sổ 16ms. Nó được khởi động bởi delta chờ làm mới đầu tiên,
+// làm mới xong là dừng, lúc rảnh không đánh thức TUI liên tục.
 func tickStreamFlush() tea.Cmd {
 	return tea.Tick(16*time.Millisecond, func(t time.Time) tea.Msg {
 		return streamFlushTickMsg{}
@@ -274,15 +346,5 @@ func listenStream(rt *host.Host) tea.Cmd {
 			return streamClearMsg{}
 		}
 		return streamDeltaMsg(delta)
-	}
-}
-
-func listenAskUser(bridge *askUserBridge) tea.Cmd {
-	return func() tea.Msg {
-		req, ok := <-bridge.requests
-		if !ok {
-			return nil
-		}
-		return askUserMsg(req)
 	}
 }

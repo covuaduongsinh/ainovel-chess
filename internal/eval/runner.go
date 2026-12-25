@@ -13,7 +13,6 @@ import (
 	"github.com/voocel/ainovel-cli/internal/domain"
 	"github.com/voocel/ainovel-cli/internal/entry/startup"
 	"github.com/voocel/ainovel-cli/internal/host"
-	"github.com/voocel/ainovel-cli/internal/logger"
 )
 
 // RunOptions điều khiển một lần chạy case đơn.
@@ -25,8 +24,7 @@ type RunOptions struct {
 
 // RunCase điều khiển một lần chạy case: lắp ráp host → khởi động → tiến theo giới hạn số chương → Abort khi đến điểm.
 // bundle đã được phía gọi ghi đè variant (nếu có). error trả về là "lỗi runtime" (cơ sở hard fail);
-// viết xong bình thường hoặc dừng bình thường đều trả về nil. Không đặt ask_user handler —
-// trong chế độ không người trực, công cụ này tự động trả về thông báo không chặn.
+// viết xong bình thường hoặc dừng bình thường đều trả về nil.
 //
 // RunCase chiếm độc quyền và reset OutputDir: StartPrepared chỉ reset progress/checkpoints,
 // không xóa artifact như chapters/foundation, tái sử dụng thư mục cũ sẽ để sản phẩm còn sót
@@ -46,29 +44,23 @@ func RunCase(cfg bootstrap.Config, bundle assets.Bundle, c Case, opts RunOptions
 		cfg.Style = c.Style
 	}
 
-	eng, err := host.New(cfg, bundle)
+	eng, err := host.New(cfg, bundle, host.WithFileLog("headless.log", false))
 	if err != nil {
 		return fmt.Errorf("lắp ráp host: %w", err)
 	}
-	// Ghi vào logs/headless.log, các quy tắc runtime của diag (stream idle storm, v.v.) lấy bằng chứng từ đây;
-	// session jsonl được engine tự ghi, không cần nối thêm. Thứ tự defer căn chỉnh với headless:
-	// Close thực thi trước cleanup, log kết thúc vẫn được file bắt.
-	cleanup := logger.SetupFile(eng.Dir(), "headless.log", false)
-	defer cleanup()
 	defer eng.Close()
+	if logErr := eng.FileLogError(); logErr != nil {
+		return fmt.Errorf("log file đánh giá không khả dụng: %w", logErr)
+	}
 
-	plan, err := startup.PrepareQuick(startup.Request{
-		Mode:       startup.ModeQuick,
-		UserPrompt: c.Prompt,
-		OutputDir:  eng.Dir(),
-	})
+	prompt, err := startup.PrepareQuick(c.Prompt)
 	if err != nil {
 		return err
 	}
-	if err := eng.PrepareUserRules(context.Background(), plan.RawPrompt); err != nil {
+	if err := eng.PrepareUserRules(context.Background(), prompt); err != nil {
 		return fmt.Errorf("chuẩn bị quy tắc người dùng: %w", err)
 	}
-	if err := eng.StartPrepared(plan.StartPrompt); err != nil {
+	if err := eng.StartPrepared(prompt); err != nil {
 		return fmt.Errorf("khởi động: %w", err)
 	}
 

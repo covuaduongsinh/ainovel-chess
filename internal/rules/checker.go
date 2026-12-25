@@ -1,9 +1,7 @@
 package rules
 
 import (
-	"fmt"
 	"strings"
-	"unicode/utf8"
 )
 
 // Check kiểm tra cơ học nội dung chương theo quy tắc có cấu trúc, trả về danh sách vi phạm thực tế.
@@ -15,21 +13,16 @@ import (
 //
 // Tham số:
 //   - text: nội dung chương (bản nháp hoặc bản cuối đều được)
-//   - wordCount: số chữ của chương (đếm theo rune). Khi <0, checker tự tính để tránh bên gọi quét O(n) lặp lại.
 //   - s: quy tắc có cấu trúc sau khi hợp nhất; khi IsEmpty thì trả về nil ngay.
-func Check(text string, wordCount int, s Structured) []Violation {
+func Check(text string, s Structured) []Violation {
 	if s.IsEmpty() {
 		return nil
-	}
-	if wordCount < 0 {
-		wordCount = utf8.RuneCountInString(text)
 	}
 
 	var violations []Violation
 	violations = appendForbiddenChars(violations, text, s.ForbiddenChars)
 	violations = appendForbiddenPhrases(violations, text, s.ForbiddenPhrases)
 	violations = appendFatigueWords(violations, text, s.FatigueWords)
-	violations = appendChapterWords(violations, wordCount, s.ChapterWords)
 	return violations
 }
 
@@ -93,42 +86,5 @@ func appendFatigueWords(vs []Violation, text string, m map[string]int) []Violati
 			Severity: SeverityWarning,
 		})
 	}
-	return vs
-}
-
-// chapter_words: độ lệch số chữ.
-// Độ lệch < 20%: warning; độ lệch ≥ 20%: error.
-// Công thức độ lệch: khi dưới min dùng (min-actual)/min; khi trên max dùng (actual-max)/max.
-func appendChapterWords(vs []Violation, wordCount int, rng *WordRange) []Violation {
-	if rng == nil {
-		return vs
-	}
-	var deviation float64
-	switch {
-	case wordCount < rng.Min:
-		if rng.Min == 0 {
-			return vs
-		}
-		deviation = float64(rng.Min-wordCount) / float64(rng.Min)
-	case wordCount > rng.Max:
-		if rng.Max == 0 {
-			return vs
-		}
-		deviation = float64(wordCount-rng.Max) / float64(rng.Max)
-	default:
-		return vs // trong phạm vi
-	}
-
-	severity := SeverityWarning
-	if deviation >= ChapterWordsDeviationThreshold {
-		severity = SeverityError
-	}
-	vs = append(vs, Violation{
-		Rule:      "chapter_words",
-		Limit:     fmt.Sprintf("%d-%d", rng.Min, rng.Max),
-		Actual:    wordCount,
-		Deviation: deviation,
-		Severity:  severity,
-	})
 	return vs
 }

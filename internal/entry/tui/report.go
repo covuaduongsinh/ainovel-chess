@@ -16,6 +16,7 @@ type reportState struct {
 	reqID      int
 	report     *diag.Report
 	exportPath string // đường dẫn file chẩn đoán đã ẩn thông tin nhạy cảm, render ở đầu báo cáo để dán issue
+	exportErr  error
 	loading    bool
 	renderW    int
 	startedAt  time.Time
@@ -37,10 +38,11 @@ func newReportState(width, height int, reqID int, startedAt time.Time) *reportSt
 	return state
 }
 
-func (s *reportState) load(report diag.Report, contentW int, exportPath string, finishedAt time.Time) {
+func (s *reportState) load(report diag.Report, contentW int, exportPath string, exportErr error, finishedAt time.Time) {
 	s.loading = false
 	s.report = &report
 	s.exportPath = exportPath
+	s.exportErr = exportErr
 	s.finishedAt = finishedAt
 	s.setContent(contentW)
 }
@@ -51,7 +53,7 @@ func (s *reportState) setContent(contentW int) {
 	case s.loading:
 		s.viewport.SetContent(renderReportLoadingText(contentW, s.startedAt))
 	case s.report != nil:
-		s.viewport.SetContent(renderReportText(*s.report, contentW, s.exportPath, s.startedAt, s.finishedAt))
+		s.viewport.SetContent(renderReportText(*s.report, contentW, s.exportPath, s.exportErr, s.startedAt, s.finishedAt))
 	default:
 		s.viewport.SetContent("Báo cáo chẩn đoán không khả dụng")
 	}
@@ -72,7 +74,7 @@ func reportModalSize(termW, termH int) (int, int) {
 	return w, h
 }
 
-func renderReportText(report diag.Report, width int, exportPath string, startedAt, finishedAt time.Time) string {
+func renderReportText(report diag.Report, width int, exportPath string, exportErr error, startedAt, finishedAt time.Time) string {
 	var b strings.Builder
 	st := report.Stats
 
@@ -87,6 +89,9 @@ func renderReportText(report diag.Report, width int, exportPath string, startedA
 		b.WriteString(exportStyle.Render("Đã xuất chẩn đoán ẩn thông tin nhạy cảm (có thể dán vào GitHub issue)"))
 		b.WriteString("\n")
 		b.WriteString(dimStyle.Render(wrapText(exportPath, width)))
+		b.WriteString("\n\n")
+	} else if exportErr != nil {
+		b.WriteString(lipgloss.NewStyle().Foreground(colorError).Render("Xuất chẩn đoán đã ẩn thông tin thất bại: " + exportErr.Error()))
 		b.WriteString("\n\n")
 	}
 
@@ -302,6 +307,13 @@ func wrapText(s string, maxWidth int) string {
 	var b strings.Builder
 	lineW := 0
 	for _, r := range s {
+		// Tại chỗ xuống dòng gốc phải đặt lại chiều rộng dòng: '\n' rộng 0, không đặt lại sẽ khiến chiều rộng cộng dồn của thông điệp nhiều dòng
+		// bị hiểu nhầm là quá rộng, từ dòng đầu bị ngắt trở đi mọi dòng sau đều bị chèn xuống dòng giả + thụt (vỡ cả khối).
+		if r == '\n' {
+			b.WriteRune(r)
+			lineW = 0
+			continue
+		}
 		w := lipgloss.Width(string(r))
 		if lineW+w > maxWidth && lineW > 0 {
 			b.WriteRune('\n')

@@ -19,7 +19,7 @@ func setupDossierStore(t *testing.T) *store.Store {
 	if err := st.Outline.SaveOutline([]domain.OutlineEntry{{Chapter: 1, Title: "Start", CoreEvent: "Begin"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Progress.Init("test", 1); err != nil {
+	if err := st.Progress.Init(1); err != nil {
 		t.Fatal(err)
 	}
 	return st
@@ -48,7 +48,7 @@ func TestContextToolInjectsFactDossier(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tool := NewContextTool(st, References{}, "default")
+	tool := newTestContextTool(st, References{}, "default")
 
 	// Đường architect (chapter=0)
 	architectRaw, err := tool.Execute(context.Background(), json.RawMessage(`{}`))
@@ -91,7 +91,7 @@ func TestContextToolSkipsDisabledDossier(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tool := NewContextTool(st, References{}, "default")
+	tool := newTestContextTool(st, References{}, "default")
 	raw, err := tool.Execute(context.Background(), json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)

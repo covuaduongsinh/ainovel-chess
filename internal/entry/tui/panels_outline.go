@@ -133,8 +133,8 @@ func renderOutlineCell(e host.OutlineSnapshot, snap host.UISnapshot, chNumW, tit
 	return marker + " " + chRendered + " " + titleRendered
 }
 
-// truncateWidth cắt theo "chiều rộng thị giác" (ký tự tiếng Trung tính 2 cột), cùng nguồn với lipgloss.Width.
-// truncate thông thường tính theo số rune, với tiếng Trung sẽ cắt đến độ rộng gấp đôi, không dùng được khi cần căn cột.
+// truncateWidth cắt theo "chiều rộng thị giác" (ký tự CJK tính 2 cột), cùng nguồn với lipgloss.Width.
+// Không thêm dấu ba chấm, dùng chung cho canh cột ô lưới và truncate.
 func truncateWidth(s string, maxW int) string {
 	if lipgloss.Width(s) <= maxW {
 		return s
@@ -192,8 +192,7 @@ func renderDetailContent(snap host.UISnapshot, contentW int) string {
 		b.WriteString(panelTitleStyle.Render(":: Nhân vật"))
 		b.WriteString("\n")
 		for _, c := range snap.Characters {
-			b.WriteString(cardContentStyle.Render("· " + truncate(c, contentW-2)))
-			b.WriteString("\n")
+			writeBulletWrapped(&b, c, contentW, cardContentStyle)
 		}
 		b.WriteString("\n")
 	}
@@ -205,10 +204,19 @@ func renderDetailContent(snap host.UISnapshot, contentW int) string {
 		b.WriteString(cardContentStyle.Render(truncate(fmt.Sprintf("Đã xuất hiện: %d nhân vật", snap.SupportingCount), contentW)))
 		b.WriteString("\n")
 		for _, name := range snap.RecentSupporting {
-			b.WriteString(cardContentStyle.Render("· " + truncate(name, contentW-2)))
-			b.WriteString("\n")
+			writeBulletWrapped(&b, name, contentW, cardContentStyle)
 		}
 		b.WriteString("\n")
+	}
+
+	if snap.Synopsis != "" {
+		b.WriteString(panelTitleStyle.Render(":: Giới thiệu"))
+		b.WriteString("\n")
+		for _, line := range wrapStreamText(snap.Synopsis, contentW) {
+			b.WriteString(lipgloss.NewStyle().Foreground(colorDim).Render(line))
+			b.WriteString("\n")
+		}
+		b.WriteString("\n\n")
 	}
 
 	// Tiền đề
@@ -225,25 +233,44 @@ func renderDetailContent(snap host.UISnapshot, contentW int) string {
 	if snap.LastCommitSummary != "" {
 		b.WriteString(cardTitleStyle.Render("~ Commit gần nhất ~"))
 		b.WriteString("\n")
-		b.WriteString(cardContentStyle.Render(snap.LastCommitSummary))
-		b.WriteString("\n\n")
+		writeWrapped(&b, snap.LastCommitSummary, contentW, cardContentStyle)
+		b.WriteString("\n")
 	}
 
 	if snap.LastReviewSummary != "" {
 		b.WriteString(cardTitleStyle.Render("~ Đánh giá gần nhất ~"))
 		b.WriteString("\n")
-		b.WriteString(cardContentStyle.Render(snap.LastReviewSummary))
-		b.WriteString("\n\n")
+		writeWrapped(&b, snap.LastReviewSummary, contentW, cardContentStyle)
+		b.WriteString("\n")
 	}
 
 	if len(snap.RecentSummaries) > 0 {
 		b.WriteString(cardTitleStyle.Render("~ Tóm tắt ~"))
 		b.WriteString("\n")
 		for _, s := range snap.RecentSummaries {
-			b.WriteString(cardContentStyle.Render(truncate(s, contentW)))
-			b.WriteString("\n")
+			writeWrapped(&b, s, contentW, cardContentStyle)
 		}
 	}
 
 	return b.String()
+}
+
+// writeWrapped ghi một đoạn văn bản xuống dòng theo chiều rộng hiển thị, mỗi dòng render style riêng.
+func writeWrapped(b *strings.Builder, text string, contentW int, style lipgloss.Style) {
+	for _, line := range wrapStreamText(text, max(8, contentW)) {
+		b.WriteString(style.Render(line))
+		b.WriteString("\n")
+	}
+}
+
+// writeBulletWrapped ghi một mục "· ": xuống dòng theo chiều rộng hiển thị, dòng tiếp thụt treo hai cột.
+func writeBulletWrapped(b *strings.Builder, text string, contentW int, style lipgloss.Style) {
+	for i, line := range wrapStreamText(text, max(8, contentW-2)) {
+		prefix := "· "
+		if i > 0 {
+			prefix = "  "
+		}
+		b.WriteString(style.Render(prefix + line))
+		b.WriteString("\n")
+	}
 }

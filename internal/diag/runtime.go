@@ -107,7 +107,7 @@ func analyzeCheckpoints(cps []domain.Checkpoint) (current, stuck string, count i
 	return current, stuck, count
 }
 
-// captureSessions quet coordinator + cac phien sub-agent gan day, tong hop khu nhan dang.
+// captureSessions quét các phiên Worker hoạt động gần đây, khử nhận dạng rồi tổng hợp.
 func captureSessions(dir string, rc *RuntimeCapture) {
 	sessDir := filepath.Join(dir, "meta", "sessions")
 	files := sessionFiles(sessDir)
@@ -121,20 +121,11 @@ func captureSessions(dir string, rc *RuntimeCapture) {
 		// Tong hop chi xet cua so gan cuoi: trong luong chay dai subagent/novel_context tich luy hang tram lan la tien trien binh thuong,
 		// khong phai vong lap; vong lap chet that su la tap trung cao do o phan gan cuoi.
 		aggregateRepeats(f.agent, tailEvents(evs, repeatWindow), repeats, dups)
-		// Xuong bo uu tien lay tu coordinator -- vong lap phan phat ro rang nhat o day.
-		if f.agent == "coordinator" && len(evs) > 0 {
+		// files xếp theo thời gian hoạt động giảm dần; lấy phiên không rỗng đầu tiên làm hiện trường hiện tại.
+		if len(rc.Tail) == 0 && len(evs) > 0 {
 			rc.Tail = tailEvents(evs, sessionTail)
 		}
 		rc.Sources = append(rc.Sources, "sessions/"+f.path)
-	}
-	if len(rc.Tail) == 0 {
-		// Khi khong co phien coordinator, lui ve sub-agent gan day nhat.
-		for _, f := range files {
-			if evs := scanSessionTailOnly(filepath.Join(sessDir, f.path), f.agent); len(evs) > 0 {
-				rc.Tail = tailEvents(evs, sessionTail)
-				break
-			}
-		}
 	}
 
 	rc.Repeats = topRepeats(repeats)
@@ -147,17 +138,12 @@ type sessionFile struct {
 	agent string
 }
 
-// sessionFiles tra ve coordinator.jsonl + cac phien sub-agent hoat dong gan day nhat.
+// sessionFiles trả về các phiên Worker hoạt động gần đây nhất.
 func sessionFiles(sessDir string) []sessionFile {
-	var out []sessionFile
-	if _, err := os.Stat(filepath.Join(sessDir, "coordinator.jsonl")); err == nil {
-		out = append(out, sessionFile{path: "coordinator.jsonl", agent: "coordinator"})
-	}
-
 	agentsDir := filepath.Join(sessDir, "agents")
 	entries, err := os.ReadDir(agentsDir)
 	if err != nil {
-		return out
+		return nil
 	}
 	type withTime struct {
 		name string
@@ -173,6 +159,7 @@ func sessionFiles(sessDir string) []sessionFile {
 		}
 	}
 	sort.Slice(agents, func(i, j int) bool { return agents[i].mod > agents[j].mod })
+	out := make([]sessionFile, 0, min(len(agents), recentAgents))
 	for i, a := range agents {
 		if i >= recentAgents {
 			break
@@ -227,26 +214,6 @@ func aggregateRepeats(agent string, evs []SkelEvent, repeats, dups map[string]in
 			dups[ev.TextSha]++
 		}
 	}
-}
-
-// scanSessionTailOnly chi lay xuong (khong tinh tong hop), dung de du phong khi coordinator vang mat.
-func scanSessionTailOnly(path, agent string) []SkelEvent {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	var evs []SkelEvent
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
-	for sc.Scan() {
-		var sl sessionLine
-		if json.Unmarshal(sc.Bytes(), &sl) != nil {
-			continue
-		}
-		evs = append(evs, redactMessage(agent, sl.Message))
-	}
-	return evs
 }
 
 func tailEvents(evs []SkelEvent, n int) []SkelEvent {

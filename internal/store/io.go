@@ -97,6 +97,11 @@ func (io *IO) WriteMarkdown(rel string, content string) error {
 	return io.WriteFileUnlocked(rel, []byte(content))
 }
 
+// WriteMarkdownUnlocked ghi sidecar .md. Quy ước: mỗi .md là bản xem best-effort cho người đọc của .json tương ứng,
+// tuyệt đối không phải nguồn dữ liệu — lúc chạy và lúc xuất đều render lại từ .json.
+// Mỗi phương thức Save ghi .json trước rồi ghi .md này trong cùng khoá ghi, là hai lần tmp+rename độc lập;
+// sập giữa hai lần sẽ để .md tụt sau .json, chấp nhận được (không ai đọc .md làm dữ liệu,
+// lần ghi sau cùng scope sẽ tự lành). Cố ý không thêm commit nguyên tử hai tệp — đó là thiết kế thừa.
 func (io *IO) WriteMarkdownUnlocked(rel string, content string) error {
 	return io.WriteFileUnlocked(rel, []byte(content))
 }
@@ -121,6 +126,20 @@ func (io *IO) AppendLineUnlocked(rel string, data []byte) error {
 		return err
 	}
 	return f.Sync()
+}
+
+// syncFileUnlocked xác nhận bản ghi nối đã tồn tại được lưu bền khi phát lại bất biến.
+// Caller chịu trách nhiệm giữ khoá ghi io.mu.
+func (io *IO) syncFileUnlocked(rel string) error {
+	f, err := os.OpenFile(io.path(rel), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (io *IO) RemoveFile(rel string) error {

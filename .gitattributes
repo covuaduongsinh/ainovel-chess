@@ -1,0 +1,3 @@
+# Cố định ký tự xuống dòng: cả blob lẫn thư mục làm việc đều dùng LF, đè lên khác biệt core.autocrlf giữa các máy.
+# Mọi blob trong kho vốn đã được lưu bằng LF; công cụ trộn kiểu xuống dòng trên Windows từng gây ra hàng loạt thay đổi ảo.
+* text=auto eol=lf

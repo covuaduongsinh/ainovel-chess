@@ -15,18 +15,26 @@ import (
 const defaultStoreSummaryBudgetTokens = 7000
 
 type writerStoreSummaryState struct {
-	progress          *domain.Progress
-	chapter           int
-	currentOutline    *domain.OutlineEntry
-	chapterPlan       *domain.ChapterPlan
-	recentSummaries   []domain.ChapterSummary
-	currentArcSummary *domain.ArcSummary
-	currentVolSummary *domain.VolumeSummary
-	snapshots         []domain.CharacterSnapshot
-	foreshadow        []domain.ForeshadowEntry
-	timeline          []domain.TimelineEvent
-	styleRules        *domain.WritingStyleRules
-	pendingReviews    []writerPendingReview
+	progress        *domain.Progress
+	chapter         int
+	boundary        *store.ArcBoundary
+	currentOutline  *domain.OutlineEntry
+	chapterPlan     *domain.ChapterPlan
+	recentSummaries []domain.ChapterSummary
+	priorArcSummary *domain.ArcSummary
+	priorVolSummary *domain.VolumeSummary
+	snapshots       []domain.CharacterSnapshot
+	foreshadow      []domain.ForeshadowEntry
+	timeline        []domain.TimelineEvent
+	styleRules      *domain.WritingStyleRules
+	pendingReviews  []writerPendingReview
+	warnings        []string
+}
+
+func (s *writerStoreSummaryState) warn(scope string, err error) {
+	if s != nil && err != nil {
+		s.warnings = append(s.warnings, fmt.Sprintf("%s đọc thất bại: %v", scope, err))
+	}
 }
 
 type writerPendingReview struct {
@@ -57,7 +65,7 @@ func buildWriterStoreSummaryText(s *store.Store, budgetTokens int) (string, bool
 	if len(parts) == 0 {
 		return "", false, nil
 	}
-	return "Nội dung dưới đây lấy từ store lưu trữ bền vững của tiểu thuyết, dùng để khôi phục ngữ cảnh viết sau khi nén.\n\n" + strings.Join(parts, "\n\n"), true, nil
+	return strings.Join(parts, "\n\n"), true, nil
 }
 
 func buildWriterRestoreText(s *store.Store, budgetTokens int) (string, bool, error) {
@@ -84,6 +92,17 @@ func buildWriterRestoreText(s *store.Store, budgetTokens int) (string, bool, err
 	return "<post-compact-context>\n" + strings.Join(parts, "\n\n") + "\n</post-compact-context>", true, nil
 }
 
+func writerContextChapter(progress *domain.Progress) int {
+	if progress.InProgressChapter > 0 {
+		return progress.InProgressChapter
+	}
+	// Engine làm mới gói khôi phục trước cả khi đánh dấu InProgressChapter, mục tiêu làm lại lấy từ đầu hàng đợi.
+	if len(progress.PendingRewrites) > 0 {
+		return progress.PendingRewrites[0]
+	}
+	return progress.CurrentChapter
+}
+
 func loadWriterStoreSummaryState(s *store.Store) (*writerStoreSummaryState, bool, error) {
 	if s == nil {
 		return nil, false, nil
@@ -93,10 +112,7 @@ func loadWriterStoreSummaryState(s *store.Store) (*writerStoreSummaryState, bool
 		return nil, false, err
 	}
 
-	chapter := progress.CurrentChapter
-	if progress.InProgressChapter > 0 {
-		chapter = progress.InProgressChapter
-	}
+	chapter := writerContextChapter(progress)
 	if chapter <= 1 {
 		return nil, false, nil
 	}
@@ -113,46 +129,40 @@ func loadWriterStoreSummaryState(s *store.Store) (*writerStoreSummaryState, bool
 
 	state.chapterPlan, err = s.Drafts.LoadChapterPlan(chapter)
 	if err != nil {
-		return nil, false, err
+		state.warn("chapter_plan", err)
 	}
 	state.currentOutline, err = s.Outline.GetChapterOutline(chapter)
 	if err != nil {
-		state.currentOutline = nil
+		state.warn("chapter_outline", err)
 	}
 	if state.currentOutline == nil {
 		if outline, layeredErr := s.Outline.GetChapterFromLayered(chapter); layeredErr == nil {
 			state.currentOutline = outline
+		} else {
+			state.warn("layered_chapter_outline", layeredErr)
 		}
 	}
 
 	state.recentSummaries, err = s.Summaries.LoadRecentSummaries(chapter, profile.SummaryWindow)
 	if err != nil {
-		return nil, false, err
-	}
-	state.snapshots, err = s.Characters.LoadLatestSnapshots()
-	if err != nil {
-		return nil, false, err
+		state.warn("recent_summaries", err)
 	}
 	state.foreshadow, err = s.World.LoadActiveForeshadow()
 	if err != nil {
-		return nil, false, err
+		state.warn("foreshadow", err)
 	}
 	state.timeline, err = s.World.LoadRecentTimeline(chapter, profile.TimelineWindow)
 	if err != nil {
-		return nil, false, err
-	}
-	state.styleRules, err = s.World.LoadStyleRules()
-	if err != nil {
-		return nil, false, err
+		state.warn("timeline", err)
 	}
 	state.pendingReviews, err = loadPendingReviewsForStoreState(s, chapter)
 	if err != nil {
-		return nil, false, err
+		state.warn("pending_reviews", err)
 	}
 
-	loadLayeredSummariesForStoreState(s, progress, chapter, state)
+	loadWriterChapterMemory(s, state)
 
-	hasSummaries := len(state.recentSummaries) > 0 || state.currentArcSummary != nil || state.currentVolSummary != nil
+	hasSummaries := len(state.recentSummaries) > 0 || state.priorArcSummary != nil || state.priorVolSummary != nil
 	hasWorkingState := state.chapterPlan != nil || state.currentOutline != nil
 	if !hasSummaries || !hasWorkingState {
 		return nil, false, nil
@@ -169,10 +179,7 @@ func loadWriterRestoreState(s *store.Store) (*writerStoreSummaryState, error) {
 		return nil, err
 	}
 
-	chapter := progress.CurrentChapter
-	if progress.InProgressChapter > 0 {
-		chapter = progress.InProgressChapter
-	}
+	chapter := writerContextChapter(progress)
 	if chapter <= 0 {
 		return nil, nil
 	}
@@ -186,20 +193,25 @@ func loadWriterRestoreState(s *store.Store) (*writerStoreSummaryState, error) {
 		progress: progress,
 		chapter:  chapter,
 	}
-	state.chapterPlan, _ = s.Drafts.LoadChapterPlan(chapter)
-	state.currentOutline, _ = s.Outline.GetChapterOutline(chapter)
+	state.chapterPlan, err = s.Drafts.LoadChapterPlan(chapter)
+	state.warn("chapter_plan", err)
+	state.currentOutline, err = s.Outline.GetChapterOutline(chapter)
+	state.warn("chapter_outline", err)
 	if state.currentOutline == nil {
-		state.currentOutline, _ = s.Outline.GetChapterFromLayered(chapter)
+		state.currentOutline, err = s.Outline.GetChapterFromLayered(chapter)
+		state.warn("layered_chapter_outline", err)
 	}
-	state.snapshots, _ = s.Characters.LoadLatestSnapshots()
-	state.foreshadow, _ = s.World.LoadActiveForeshadow()
-	state.pendingReviews, _ = loadPendingReviewsForStoreState(s, chapter)
-	state.styleRules, _ = s.World.LoadStyleRules()
-	state.timeline, _ = s.World.LoadRecentTimeline(chapter, profile.TimelineWindow)
+	state.foreshadow, err = s.World.LoadActiveForeshadow()
+	state.warn("foreshadow", err)
+	state.pendingReviews, err = loadPendingReviewsForStoreState(s, chapter)
+	state.warn("pending_reviews", err)
+	state.timeline, err = s.World.LoadRecentTimeline(chapter, profile.TimelineWindow)
+	state.warn("timeline", err)
 	if chapter > 1 {
-		state.recentSummaries, _ = s.Summaries.LoadRecentSummaries(chapter, min(profile.SummaryWindow, 2))
+		state.recentSummaries, err = s.Summaries.LoadRecentSummaries(chapter, min(profile.SummaryWindow, 2))
+		state.warn("recent_summaries", err)
 	}
-	loadLayeredSummariesForStoreState(s, progress, chapter, state)
+	loadWriterChapterMemory(s, state)
 	if isEmptySummarySection(state.chapterPlan) &&
 		isEmptySummarySection(state.currentOutline) &&
 		isEmptySummarySection(state.snapshots) &&
@@ -220,14 +232,18 @@ func writerStoreProgressSection(state *writerStoreSummaryState) map[string]any {
 	if state == nil || state.progress == nil {
 		return nil
 	}
+	volume, arc := state.progress.CurrentVolume, state.progress.CurrentArc
+	if state.boundary != nil {
+		volume, arc = state.boundary.Volume, state.boundary.Arc
+	}
 	return map[string]any{
 		"phase":               state.progress.Phase,
 		"flow":                state.progress.Flow,
 		"current_chapter":     state.chapter,
 		"completed_chapters":  state.progress.CompletedChapters,
 		"completed_count":     len(state.progress.CompletedChapters),
-		"current_volume":      state.progress.CurrentVolume,
-		"current_arc":         state.progress.CurrentArc,
+		"current_volume":      volume,
+		"current_arc":         arc,
 		"in_progress_chapter": state.progress.InProgressChapter,
 	}
 }
@@ -235,11 +251,12 @@ func writerStoreProgressSection(state *writerStoreSummaryState) map[string]any {
 func writerStoreSummarySections(state *writerStoreSummaryState) []writerStoreSection {
 	return []writerStoreSection{
 		{heading: "Tiến độ hiện tại", data: writerStoreProgressSection(state)},
+		{heading: "Cảnh báo dữ liệu", data: state.warnings},
 		{heading: "Tóm tắt chương gần đây", data: state.recentSummaries},
 		{heading: "Kế hoạch chương hiện tại", data: state.chapterPlan},
 		{heading: "Đại cương chương hiện tại", data: state.currentOutline},
-		{heading: "Tóm tắt arc hiện tại", data: state.currentArcSummary},
-		{heading: "Tóm tắt tập hiện tại", data: state.currentVolSummary},
+		{heading: "Tóm tắt arc trước", data: state.priorArcSummary},
+		{heading: "Tóm tắt tập trước", data: state.priorVolSummary},
 		{heading: "Snapshot nhân vật", data: state.snapshots},
 		{heading: "Phục bút đang hoạt động", data: state.foreshadow},
 		{heading: "Vấn đề thẩm định chờ sửa", data: state.pendingReviews},
@@ -251,14 +268,15 @@ func writerStoreSummarySections(state *writerStoreSummaryState) []writerStoreSec
 func writerRestoreSections(state *writerStoreSummaryState) []writerStoreSection {
 	return []writerStoreSection{
 		{heading: "Tiến độ hiện tại", data: writerStoreProgressSection(state)},
+		{heading: "Cảnh báo dữ liệu", data: state.warnings},
 		{heading: "Kế hoạch chương hiện tại", data: state.chapterPlan},
 		{heading: "Đại cương chương hiện tại", data: state.currentOutline},
 		{heading: "Vấn đề thẩm định chờ sửa", data: state.pendingReviews},
 		{heading: "Snapshot nhân vật", data: state.snapshots},
 		{heading: "Tóm tắt chương gần đây", data: state.recentSummaries},
 		{heading: "Phục bút đang hoạt động", data: state.foreshadow},
-		{heading: "Tóm tắt arc hiện tại", data: state.currentArcSummary},
-		{heading: "Tóm tắt tập hiện tại", data: state.currentVolSummary},
+		{heading: "Tóm tắt arc trước", data: state.priorArcSummary},
+		{heading: "Tóm tắt tập trước", data: state.priorVolSummary},
 		{heading: "Timeline gần đây", data: state.timeline},
 		{heading: "Quy tắc phong cách", data: state.styleRules},
 	}
@@ -291,7 +309,7 @@ func loadPendingReviewsForStoreState(s *store.Store, chapter int) ([]writerPendi
 	for ch := chapter - 1; ch >= start; ch-- {
 		review, err := s.World.LoadReview(ch)
 		if err != nil {
-			return nil, err
+			return pending, err
 		}
 		if compact, ok := compactPendingReview(review); ok {
 			pending = append(pending, compact)
@@ -299,7 +317,7 @@ func loadPendingReviewsForStoreState(s *store.Store, chapter int) ([]writerPendi
 	}
 	global, err := s.World.LoadLastReview(chapter - 1)
 	if err != nil {
-		return nil, err
+		return pending, err
 	}
 	if compact, ok := compactPendingReview(global); ok {
 		alreadyIncluded := false
@@ -347,28 +365,38 @@ func compactPendingReview(review *domain.ReviewEntry) (writerPendingReview, bool
 	return item, true
 }
 
-func loadLayeredSummariesForStoreState(s *store.Store, progress *domain.Progress, chapter int, state *writerStoreSummaryState) {
-	if s == nil || progress == nil || state == nil {
+// Nén và khôi phục dùng ranh giới lịch sử của chương mục tiêu, không được tiêm lại tiền tuyến toàn sách của Progress làm sự thật hiện tại.
+func loadWriterChapterMemory(s *store.Store, state *writerStoreSummaryState) {
+	if !state.progress.Layered {
+		var err error
+		state.snapshots, err = s.Characters.LoadLatestSnapshots()
+		state.warn("character_snapshots", err)
+		state.styleRules, err = s.World.LoadStyleRules()
+		state.warn("style_rules", err)
 		return
 	}
-	volume, arc := progress.CurrentVolume, progress.CurrentArc
-	if volume <= 0 || arc <= 0 {
-		if v, a, err := s.Outline.LocateChapter(chapter); err == nil {
-			volume, arc = v, a
-		} else if v, a, err := s.Outline.LocateChapter(max(chapter-1, 1)); err == nil {
-			volume, arc = v, a
-		}
-	}
-	if volume <= 0 {
+	b, err := s.Outline.CheckArcBoundary(state.chapter)
+	state.warn("chapter_location", err)
+	if err != nil || b == nil {
 		return
 	}
-	if sum, err := s.Summaries.LoadVolumeSummary(volume); err == nil {
-		state.currentVolSummary = sum
+	state.boundary = b
+	state.snapshots, err = s.Characters.LoadSnapshotsBefore(state.chapter)
+	state.warn("character_snapshots", err)
+	state.styleRules, err = s.World.LoadStyleRulesBefore(b.Volume, b.Arc)
+	state.warn("style_rules", err)
+	if b.Volume > 1 {
+		state.priorVolSummary, err = s.Summaries.LoadVolumeSummary(b.Volume - 1)
+		state.warn("volume_summary", err)
 	}
-	if arc > 0 {
-		if sum, err := s.Summaries.LoadArcSummary(volume, arc); err == nil {
-			state.currentArcSummary = sum
-		}
+	if b.StartChapter <= 1 {
+		return
+	}
+	prior, err := s.Outline.CheckArcBoundary(b.StartChapter - 1)
+	state.warn("prior_arc_location", err)
+	if err == nil && prior != nil {
+		state.priorArcSummary, err = s.Summaries.LoadArcSummary(prior.Volume, prior.Arc)
+		state.warn("arc_summary", err)
 	}
 }
 

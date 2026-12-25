@@ -115,28 +115,6 @@ func (r *ModelRegistry) ResolveContextWindow(pattern string) int {
 	return 0
 }
 
-// List trả về tất cả mô hình (filter tùy chọn, chuỗi rỗng nghĩa là tất cả).
-func (r *ModelRegistry) List(filter string) []ModelEntry {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if filter == "" {
-		return append([]ModelEntry{}, r.models...)
-	}
-	lower := strings.ToLower(filter)
-	normalized := normalizeModelLookupID(filter)
-	var out []ModelEntry
-	for _, m := range r.models {
-		if strings.Contains(strings.ToLower(m.Provider), lower) ||
-			strings.Contains(normalizeModelLookupID(m.ID), normalized) ||
-			strings.Contains(strings.ToLower(m.ID), lower) ||
-			strings.Contains(strings.ToLower(m.Name), lower) {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
 // MergeModels hợp nhất theo provider+id không phân biệt chữ hoa/thường.
 // Giá/cửa sổ/MaxTokens/Name khác không sẽ ghi đè mục hiện có; mục mới thêm trực tiếp vào cuối.
 func (r *ModelRegistry) MergeModels(fetched []ModelEntry) {

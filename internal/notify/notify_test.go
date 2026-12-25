@@ -1,30 +1,50 @@
 package notify
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestAllowsFilter(t *testing.T) {
-	if New("", nil).allows("repeat") != true {
-		t.Error("events mac dinh nen cho qua tat ca")
+	if New("", nil).allows(KindDeadlock) != true {
+		t.Error("events mặc định phải cho qua tất cả")
 	}
-	n := New("", []string{"run_end", "budget"})
-	if !n.allows("run_end") || !n.allows("budget") {
-		t.Error("kind da liet ke nen duoc cho qua")
+	n := New("", []string{KindRunEnd, KindBudget})
+	if !n.allows(KindRunEnd) || !n.allows(KindBudget) {
+		t.Error("kind đã liệt kê phải được cho qua")
 	}
-	if n.allows("repeat") {
-		t.Error("kind chua liet ke nen bi chan")
+	if n.allows(KindDeadlock) {
+		t.Error("kind chưa liệt kê phải bị chặn")
 	}
 	var nilN *Notifier
-	if nilN.allows("run_end") {
-		t.Error("nil Notifier nen chan tat ca")
+	if nilN.allows(KindRunEnd) {
+		t.Error("nil Notifier phải chặn tất cả")
 	}
-	nilN.Send(Notification{Kind: "run_end"}) // khong duoc panic
+	nilN.Send(Notification{Kind: KindRunEnd}) // không được panic
+}
+
+func TestKindsAreUniqueAndKnown(t *testing.T) {
+	seen := map[string]bool{}
+	for _, kind := range Kinds() {
+		if kind == "" || seen[kind] {
+			t.Fatalf("tên sự kiện thông báo phải khác rỗng và duy nhất: %q", kind)
+		}
+		seen[kind] = true
+		if !IsKnownKind(kind) {
+			t.Fatalf("Kinds và IsKnownKind không nhất quán: %q", kind)
+		}
+	}
+	if IsKnownKind("repeat") {
+		t.Fatal("sự kiện repeat cũ không được tiếp tục xuất hiện trong hợp đồng mới")
+	}
 }
 
 func TestCommandChannelEnvAndStdin(t *testing.T) {
@@ -32,38 +52,90 @@ func TestCommandChannelEnvAndStdin(t *testing.T) {
 	envFile := filepath.Join(dir, "env.txt")
 	jsonFile := filepath.Join(dir, "stdin.json")
 
-	n := New(`echo "$NOTIFY_KIND|$NOTIFY_LEVEL|$NOTIFY_TITLE|$NOTIFY_BODY" > `+envFile+` && cat > `+jsonFile, nil)
-	nt := Notification{Kind: "budget", Level: "warn", Title: "ainovel: ngan sach", Body: "Da chi $8.00"}
-	n.deliver(nt) // goi dong bo de xac nhan
+	command := `echo "$NOTIFY_KIND|$NOTIFY_LEVEL|$NOTIFY_TITLE|$NOTIFY_BODY" > ` + shellQuote(envFile) + ` && cat > ` + shellQuote(jsonFile)
+	if runtime.GOOS == "windows" {
+		// Chỉ định UTF-8 (không BOM) để tiêu đề/nội dung có dấu không bị code page mặc định của PowerShell làm hỏng.
+		command = `$utf8 = New-Object System.Text.UTF8Encoding $false; ` +
+			`$line = "$env:NOTIFY_KIND|$env:NOTIFY_LEVEL|$env:NOTIFY_TITLE|$env:NOTIFY_BODY"; ` +
+			`[System.IO.File]::WriteAllText(` + powerShellQuote(envFile) + `, $line, $utf8); ` +
+			`$reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8); ` +
+			`$payload = $reader.ReadToEnd(); ` +
+			`[System.IO.File]::WriteAllText(` + powerShellQuote(jsonFile) + `, $payload, $utf8)`
+	}
+	n := New(command, nil)
+	nt := Notification{Kind: KindBudget, Level: "warn", Title: "ainovel: ngân sách", Body: "Đã chi $8.00"}
+	if err := n.deliverError(nt); err != nil {
+		t.Fatalf("command thực thi thất bại: %v", err)
+	}
 
 	env, err := os.ReadFile(envFile)
 	if err != nil {
-		t.Fatalf("command chua duoc thuc thi: %v", err)
+		t.Fatalf("command chưa được thực thi: %v", err)
 	}
-	if got := strings.TrimSpace(string(env)); got != "budget|warn|ainovel: ngan sach|Da chi $8.00" {
-		t.Errorf("truyen bien moi truong khong khop: %q", got)
+	if got := strings.TrimSpace(string(env)); got != "budget|warn|ainovel: ngân sách|Đã chi $8.00" {
+		t.Errorf("truyền biến môi trường không khớp: %q", got)
 	}
 
 	raw, err := os.ReadFile(jsonFile)
 	if err != nil {
-		t.Fatalf("stdin chua duoc truyen: %v", err)
+		t.Fatalf("stdin chưa được truyền: %v", err)
 	}
 	var decoded Notification
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("stdin khong phai JSON hop le: %v", err)
+		t.Fatalf("stdin không phải JSON hợp lệ: %v", err)
 	}
 	if decoded != nt {
-		t.Errorf("stdin JSON khong khop: %+v", decoded)
+		t.Errorf("stdin JSON không khớp: %+v", decoded)
 	}
 }
 
 func TestCommandChannelTimeoutKill(t *testing.T) {
-	n := New("sleep 30", nil)
+	command := "sleep 30"
+	if runtime.GOOS == "windows" {
+		command = "Start-Sleep -Seconds 30"
+	}
+	n := New(command, nil)
 	n.timeout = 200 * time.Millisecond
 
 	start := time.Now()
-	n.deliver(Notification{Kind: "run_end"})
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("het thoi gian chua giet cung buoc, bi chan %v", elapsed)
+	err := n.deliverError(Notification{Kind: KindRunEnd})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lệnh quá thời gian phải trả về context deadline exceeded, got %v", err)
 	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("hết thời gian chưa giết cưỡng bức, bị chặn %v", elapsed)
+	}
+}
+
+func TestFindPowerShellPrefersPwsh(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("việc chọn PowerShell chỉ áp dụng cho Windows")
+	}
+	want, err := exec.LookPath("pwsh.exe")
+	if err != nil {
+		t.Skip("chưa cài pwsh.exe, chỉ kiểm đường tương thích Windows PowerShell")
+	}
+	got, err := findPowerShell()
+	if err != nil {
+		t.Fatalf("findPowerShell: %v", err)
+	}
+	if !strings.EqualFold(filepath.Clean(got), filepath.Clean(want)) {
+		t.Fatalf("phải ưu tiên pwsh.exe, got %q, want %q", got, want)
+	}
+}
+
+func TestWindowsNotificationScriptUsesEnvironmentWithoutInterpolation(t *testing.T) {
+	for _, want := range []string{"$env:NOTIFY_TITLE", "$env:NOTIFY_BODY", "$env:NOTIFY_LEVEL", "ShowBalloonTip"} {
+		if !strings.Contains(windowsNotificationScript, want) {
+			t.Fatalf("Windows notification script missing %q", want)
+		}
+	}
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func powerShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }

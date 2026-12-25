@@ -116,7 +116,7 @@ func OutlineExhausted(snap *Snapshot) []Finding {
 		Target:     "runtime.recovery",
 		Title:      fmt.Sprintf("Dàn ý cạn kiệt: đã hoàn thành %d chương >= đã lập kế hoạch %d chương", completed, outlinedCount),
 		Evidence:   fmt.Sprintf("phase=%s, completed=%d, outlined=%d", p.Phase, completed, outlinedCount),
-		Suggestion: "Tín hiệu mở rộng/tập mới có thể chưa kích hoạt. Kiểm tra chiến lược commit phía host và logic khôi phục, xác nhận phát hiện ranh giới cung, expand_arc hoặc append_volume có thực thi bình thường không.",
+		Suggestion: "Tín hiệu mở rộng/tập mới có thể chưa kích hoạt. Kiểm tra chiến lược commit phía host và logic khôi phục, xác nhận phát hiện ranh giới cung, expand_next_arc hoặc append_volume có thực thi bình thường không.",
 	}}
 }
 

@@ -1,6 +1,8 @@
 # Đề Xuất Tái Cấu Trúc: Hybrid Coordinator — Host Định Tuyến × LLM Phán Quyết
 
-> Trạng thái: **Đã được chấp thuận và triển khai** (2026-04-20)
+> **Tài liệu lịch sử, đã bị phế bỏ.** Hybrid Coordinator đã được thay bằng kiến trúc Engine + Arbiter ngày 2026-07-12; thiết kế hiện hành xem `docs/architecture.md`, `docs/engine-rfc.md`. Tài liệu này chỉ giữ lại ghi chép quá trình ra quyết định, không được dùng làm căn cứ triển khai.
+>
+> Trạng thái lúc đó: **Đã được chấp thuận và triển khai** (2026-04-20)
 > Thời gian nghiên cứu: 2026-04-20
 > Tài liệu hiện hành tương ứng: `docs/architecture.md` §2 / §3 / §7 / §8 / §13 đã được cập nhật đồng bộ
 >
@@ -79,15 +81,14 @@ SubAgent thực thi
 
 **LLM thực chất chỉ "thực thi" chỉ thị mà Reminder đã đưa ra**. Bước trung gian này vừa tốn tokens, vừa tạo ra không chắc chắn (LLM có thể không tuân thủ hoàn toàn reminder, ví dụ lỗi định tuyến mid đã được quan sát).
 
-### 2.3 Tầng công cụ đã đảm nhận phần lớn việc phán đoán
+### 2.3 Tầng công cụ từng đảm nhận quá nhiều phán đoán ngữ nghĩa
 
-- `save_review.evaluateScorecardGate()`: Cổng kiểm tra thẻ điểm, tự động nâng cấp accept thành polish/rewrite
-- `save_review.ContractStatus` kiểm tra: contract=missed tự động nâng cấp thành rewrite
+- Bản triển khai cũ của `save_review` từng ghi đè verdict của Editor theo ngưỡng điểm cố định và trạng thái contract; nay đã xóa, phán quyết văn chương thuộc về Editor, công cụ chỉ kiểm tra giao thức và ánh xạ trạng thái một cách nguyên tử
 - `commit_chapter.CheckArcBoundary()`: Tính ngay lập tức `arc_end / needs_expansion / needs_new_volume`
 - `commit_chapter.applyCompletion()`: Phán định ngay lập tức `book_complete`
 - `CommitResult` trả về 17 trường dữ liệu thực tế
 
-**Kết luận**: Tầng công cụ đã code hóa phần lớn "phán đoán", các quyết định Coordinator đưa ra từ dữ liệu này về cơ bản chỉ là if-else.
+**Kết luận**: Các bất biến xác định về lưu trữ và giai đoạn ở lại tầng công cụ, phán đoán văn chương và ngữ nghĩa giao cho mô hình.
 
 ### 2.4 Chi phí thực tế của hiện trạng
 
@@ -244,7 +245,7 @@ func Route(s RouterState) *NextInstruction {
         if b.NeedsExpansion {
             return &NextInstruction{
                 Agent:  "architect_long",
-                Task:   fmt.Sprintf("Mở cung %d của tập %d (save_foundation type=expand_arc)", b.NextArc, b.NextVolume),
+                Task:   fmt.Sprintf("Mở cung %d của tập %d (expand_next_arc)", b.NextArc, b.NextVolume),
                 Reason: "Cung kế tiếp dạng bộ khung chờ mở",
             }
         }
@@ -514,7 +515,7 @@ lợi ích gì từ LLM thông minh hơn).
 ### 6.3 Phụ thuộc tiền điều kiện tính nhất quán tầng dữ liệu
 
 - Router ra quyết định dựa trên Progress + Checkpoint, tầng dữ liệu phải đáng tin cậy
-- `withWriteLock` hiện tại đóng gói tốt, ba bước của commit_chapter hoàn thành nguyên tử
+- `withWriteLock` + tmp/rename trên từng tệp bảo đảm thay thế nguyên tử; các bước ghi nhiều tệp của `commit_chapter` được khôi phục bằng payload đầy đủ của PendingCommit, ảnh chụp chính văn và phát lại lũy đẳng theo giai đoạn, còn thao tác cấu trúc thì sửa lại view dẫn xuất với cùng tham số; không đâu tự nhận là giao dịch nguyên tử kiểu cơ sở dữ liệu
 - Nhưng nếu tầng dữ liệu mất nhất quán (ví dụ Progress nói chương 3 đã xong nhưng thư mục chapters/ không có), Router sẽ ra quyết định sai
 - Đề xuất: Thêm một lần **kiểm tra tính nhất quán tầng dữ liệu** lúc khởi động (nếu phát hiện Progress.CompletedChapters không khớp với thư mục chapters/, báo warning)
 
@@ -659,5 +660,5 @@ Phương án Hybrid tránh được 4 vấn đề đầu, vấn đề thứ 5 gi
 - `internal/host/observer.go` — Thêm đăng ký EventToolExecEnd kích hoạt Router
 - `internal/host/flow/` — Package mới
 - `internal/tools/commit_chapter.go` L220-280 — CommitResult 17 trường đã đầy đủ
-- `internal/tools/save_review.go` L76-116 — Nâng cấp verdict và chuyển đổi Flow đã code hóa
+- `internal/tools/save_review.go` — ánh xạ nguyên tử từ verdict của Editor sang Flow/hàng đợi làm lại
 - `internal/store/outline.go` `CheckArcBoundary` — API dữ liệu ranh giới arc

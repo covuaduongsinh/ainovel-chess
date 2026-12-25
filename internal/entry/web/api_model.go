@@ -10,7 +10,7 @@ import (
 
 // roleList là danh sách các vai có thể cấu hình mô hình/mức độ suy luận riêng (nhất quán với nội bộ host).
 // "" đại diện cho mặc định (default).
-var roleList = []string{"default", "coordinator", "architect", "writer", "editor"}
+var roleList = []string{"default", "architect", "writer", "editor"}
 
 type providerInfo struct {
 	Name   string   `json:"name"`

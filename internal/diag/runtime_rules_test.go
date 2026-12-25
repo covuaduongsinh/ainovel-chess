@@ -7,9 +7,9 @@ import "testing"
 func TestRuntimeFindings_Classify(t *testing.T) {
 	rc := RuntimeCapture{
 		Repeats: []RepeatStat{
-			{Sig: "coordinator · err: InputValidationError", Count: 14}, // vong lap loi critical
-			{Sig: "coordinator · subagent", Count: 45},                  // cong cu tan so cao binh thuong -> khong tao Finding
-			{Sig: "writer · save_plan (args invalid)", Count: 4},        // tham so khong hop le warning
+			{Sig: "writer-ch07 · err: InputValidationError", Count: 14}, // vòng lặp lỗi critical
+			{Sig: "writer-ch07 · novel_context", Count: 45},             // công cụ tần số cao bình thường -> không tạo Finding
+			{Sig: "writer · save_plan (args invalid)", Count: 4},        // tham số không hợp lệ warning
 		},
 		StuckStep:  "writing.commit_ch07",
 		StuckCount: 9, // bi ket critical

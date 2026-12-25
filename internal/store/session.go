@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -31,24 +32,14 @@ func NewSessionStore(io *IO) *SessionStore {
 // Trả về chuỗi rỗng có nghĩa là không xác định, bên gọi vẫn ghi bình thường nhưng không có _meta, khi replay thì rơi về ModelSet fallback.
 type ModelLookup func(agentName string) (provider, model string)
 
-// CoordinatorLogger trả về callback OnMessage của coordinator.
-// lookup có thể là nil, khi đó ghi không có _meta (tương thích với các kịch bản không có vai như cocreate).
-func (s *SessionStore) CoordinatorLogger(lookup ModelLookup) func(agentcore.AgentMessage) {
-	return func(msg agentcore.AgentMessage) {
-		var meta *sessionLogMeta
-		if lookup != nil {
-			meta = lookupMeta(lookup, "coordinator")
-		}
-		if err := s.logEntry("meta/sessions/coordinator.jsonl", msg, meta); err != nil {
-			slog.Warn("session log failed", "agent", "coordinator", "err", err)
-		}
-	}
-}
-
 // SubAgentLogger trả về callback OnMessage của sub-agent.
 func (s *SessionStore) SubAgentLogger(lookup ModelLookup) func(agentName, task string, msg agentcore.AgentMessage) {
 	return func(agentName, task string, msg agentcore.AgentMessage) {
-		rel := s.subAgentPath(agentName, task)
+		rel, err := s.subAgentPath(agentName, task)
+		if err != nil {
+			slog.Warn("session log failed", "agent", agentName, "err", err)
+			return
+		}
 		var meta *sessionLogMeta
 		if lookup != nil {
 			meta = lookupMeta(lookup, agentName)
@@ -69,7 +60,7 @@ func lookupMeta(lookup ModelLookup, agentName string) *sessionLogMeta {
 
 // LogCoCreate thêm một mục nhật ký hội thoại đồng sáng tác vào meta/sessions/cocreate.jsonl.
 // Giai đoạn đồng sáng tác chưa gắn với tiểu thuyết cụ thể, thống nhất đưa vào thư mục gốc mặc định OutputDir (output/novel),
-// cùng vị trí với coordinator.jsonl / agents/* của sáng tác chính thức, tiện cho việc điều tra.
+// cùng vị trí với agents/* của sáng tác chính thức, tiện cho việc điều tra.
 func (s *SessionStore) LogCoCreate(entry any) error {
 	data, err := json.Marshal(entry)
 	if err != nil {
@@ -80,7 +71,7 @@ func (s *SessionStore) LogCoCreate(entry any) error {
 }
 
 // Log thêm một tin nhắn vào đường dẫn được chỉ định, tự động nén nội dung lớn.
-// Không mang _meta (điểm nhập tương thích ngược; chỉ dùng cho các đường dẫn không có vai như cocreate).
+// Không mang _meta; chỉ dùng cho các đường dẫn không có vai như cocreate.
 func (s *SessionStore) Log(rel string, msg agentcore.AgentMessage) error {
 	return s.logEntry(rel, msg, nil)
 }
@@ -134,25 +125,55 @@ func usageMeta(usage *agentcore.Usage) *sessionLogMeta {
 }
 
 // subAgentPath tạo đường dẫn tệp dựa trên agentName+task.
-func (s *SessionStore) subAgentPath(agentName, task string) string {
+func (s *SessionStore) subAgentPath(agentName, task string) (string, error) {
 	suffix := extractChapter(task)
 	if suffix != "" {
-		return fmt.Sprintf("meta/sessions/agents/%s-%s.jsonl", agentName, suffix)
+		return fmt.Sprintf("meta/sessions/agents/%s-%s.jsonl", agentName, suffix), nil
 	}
 	key := agentName + "|" + task
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if cached, ok := s.taskKey[key]; ok {
-		s.mu.Unlock()
-		return fmt.Sprintf("meta/sessions/agents/%s-%s.jsonl", agentName, cached)
+		return fmt.Sprintf("meta/sessions/agents/%s-%s.jsonl", agentName, cached), nil
+	}
+	if _, ok := s.seq[agentName]; !ok {
+		seq, err := s.maxAgentSequence(agentName)
+		if err != nil {
+			return "", err
+		}
+		s.seq[agentName] = seq
 	}
 	s.seq[agentName]++
 	suffix = fmt.Sprintf("%03d", s.seq[agentName])
 	s.taskKey[key] = suffix
-	s.mu.Unlock()
-	return fmt.Sprintf("meta/sessions/agents/%s-%s.jsonl", agentName, suffix)
+	return fmt.Sprintf("meta/sessions/agents/%s-%s.jsonl", agentName, suffix), nil
 }
 
-var chapterRe = regexp.MustCompile(`chuong\s*(\d+)`)
+func (s *SessionStore) maxAgentSequence(agentName string) (int, error) {
+	entries, err := os.ReadDir(s.io.path("meta/sessions/agents"))
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read agent sessions: %w", err)
+	}
+
+	prefix := agentName + "-"
+	maxSeq := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		seq, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".jsonl"))
+		if err == nil && seq > maxSeq {
+			maxSeq = seq
+		}
+	}
+	return maxSeq, nil
+}
+
+var chapterRe = regexp.MustCompile(`(?i)ch(?:ương|uong)\s*(\d+)`)
 
 func extractChapter(task string) string {
 	m := chapterRe.FindStringSubmatch(task)
@@ -318,8 +339,3 @@ func extractJSONFieldInt(data json.RawMessage, field string) int {
 
 // CompactTag là tiền tố đánh dấu giữ chỗ, tiện cho việc tìm kiếm và khôi phục.
 const CompactTag = "[session_compact:"
-
-// IsCompacted kiểm tra văn bản đã được nén chưa.
-func IsCompacted(text string) bool {
-	return strings.HasPrefix(text, CompactTag)
-}

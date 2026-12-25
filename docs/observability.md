@@ -11,10 +11,11 @@ Tài liệu này không phải bản sao lại các quy tắc diag, mà tập tr
 ```
 1. /diag                       # Tự động chẩn đoán, xem phần Findings
 2. cd output/{novel}/meta/     # Trực tiếp cat các artifact quan trọng
-3. cat meta/sessions/coordinator.jsonl | tail  # Xem hành vi LLM vài vòng gần nhất
+3. tail decisions.jsonl                # Xem các phán quyết gần nhất của Arbiter
+4. ls -lt sessions/agents/             # Định vị phiên Worker gần nhất rồi mới tail
 ```
 
-Những điều `/diag` chưa bao phủ (bao gồm các mục "chưa có chẩn đoán" liệt kê trong tài liệu này) cần kiểm tra thủ công theo bước 2-3.
+Những điều `/diag` chưa bao phủ (bao gồm các mục "chưa có chẩn đoán" liệt kê trong tài liệu này) cần kiểm tra thủ công theo bước 2-4.
 
 ### Báo issue: Xuất chẩn đoán đã ẩn danh
 
@@ -30,18 +31,18 @@ Sắp xếp theo "đường kiểm tra phổ biến nhất khi có sự cố":
 |---|---|---|---|---|
 | Tiến độ | `meta/progress.json` | `phase` / `flow` / `completed_chapters` | phase tiến đơn điệu, flow nằm trong tập hợp hợp lệ | phase thụt lùi / flow kẹt ở một trạng thái |
 | La bàn | `meta/compass.json` | `last_updated` và khoảng cách với chương mới nhất | gap < 15 chương | gap > 15 chương (CompassDrift kích hoạt) |
-| Danh sách nhân vật phụ | `meta/cast_ledger.json` | Số mục / tỷ lệ điền brief_role / tính nhất quán tên | Xem §4 | Xem §4 |
+| View nhân vật phụ | `meta/chapter_records/*.json` | `facts.characters` / `facts.cast_intros` | Nhân vật phụ có tên được tái sử dụng ổn định | Cùng một vai bị đổi tên liên tục |
 | Bảng theo dõi foreshadow | `meta/foreshadow.json` | Số chương đình trệ lâu nhất của `status="planted"` | < số_chương/3 | > số_chương/3 (StaleForeshadow kích hoạt) |
 | Đại cương | `meta/layered_outline.json` | Số chương còn chưa viết trong tập hiện tại | Đã mở rộng trước 1-2 chương | Đã viết đến chương hiện tại nhưng chương tiếp theo không có outline (OutlineExhausted) |
 | Hồ sơ nhân vật | `meta/characters.json` | Có tìm được nhân vật core/important trong tóm tắt N chương gần nhất không | Tìm được tất cả | Vắng mặt (GhostCharacter kích hoạt) |
 | Checkpoint | `meta/checkpoints.jsonl` | `step` ở dòng cuối có khớp với progress không | Khớp | Không khớp (khôi phục sau crash chưa tự phục hồi) |
-| Phiên Coordinator | `meta/sessions/coordinator.jsonl` | Mẫu tool_call trong 5-10 vòng gần nhất | Mỗi vòng tiến nhanh | Cùng một công cụ gọi nhiều lần trống (kẹt vòng lặp) |
+| Nhật ký phán quyết | `meta/decisions.jsonl` | facts/decision của vài phán quyết gần nhất | Phân loại đúng, hành động hợp lý | Cùng loại can thiệp bị phán quyết thất bại lặp lại |
 
 ---
 
 ## 3. Quan sát La Bàn (compass)
 
-**Thời điểm sửa**: 2026-05-08 (commit `fix: update_compass 工具自动填 last_updated`)
+**Thời điểm sửa**: 2026-05-08 (commit sửa lỗi: công cụ `update_compass` tự điền `last_updated`)
 
 ### Xem gì
 
@@ -72,50 +73,17 @@ So sánh trước và sau khi chạy truyện dài:
 
 ---
 
-## 4. Quan sát Danh Sách Nhân Vật Phụ (cast_ledger)
+## 4. Quan sát view nhân vật phụ
 
-**Tính năng triển khai**: 2026-05-08 (commit `feat: 新增配角名册自动追踪次要角色`)
+View nhân vật phụ được chiếu theo thời gian thực từ các bản ghi tiếp nhận của những chương đã hoàn thành, không còn duy trì tệp `cast_ledger.json` riêng. `facts.characters` quyết định nhân vật xuất hiện ở những chương nào, `facts.cast_intros` cung cấp lời giới thiệu không rỗng sớm nhất; nhân vật cốt lõi và biệt danh trong `characters.json` được tự động loại trừ.
 
-### Xem gì
+Chạy xong 5 chương thì xem phiên Writer gần nhất:
 
 ```bash
-cat output/{novel}/meta/cast_ledger.json | jq 'length'                     # Tổng số mục
-cat output/{novel}/meta/cast_ledger.json | jq '[.[] | select(.brief_role == "" or .brief_role == null)] | length'  # Số mục thiếu brief_role
-cat output/{novel}/meta/cast_ledger.json | jq '[.[] | select(.appearance_count >= 3)] | length'   # Số nhân vật xuất hiện nhiều (≥3 lần)
-cat output/{novel}/meta/cast_ledger.json | jq 'sort_by(-.appearance_count) | .[:10]'  # 10 nhân vật xuất hiện nhiều nhất
+tail -50 output/{novel}/meta/sessions/agents/writer-*.jsonl
 ```
 
-### Đánh giá độ khỏe
-
-| Chiều | Bình thường | Bất thường | Cách xử lý |
-|---|---|---|---|
-| **Số mục vs số chương đã hoàn thành** | Số mục ledger ≈ số chương × 0.3-0.6 | > số chương × 0.8 (nhân vật thoáng qua bị đăng ký nhầm) | Kiểm tra phần `cast_intros` trong prompt writer.md có đủ rõ ràng không |
-| **Tỷ lệ điền brief_role** | Thiếu < 30% | Thiếu > 50% | Writer bỏ điền nhiều — hướng dẫn trong prompt chưa đủ |
-| **Độ tương đồng tên trùng nhau** | Không có tên nghi ngờ trùng người | Cùng xuất hiện "Lý X" / "Bác Lý" / "Chưởng quầy X" | LLM viết tên không nhất quán — thêm ràng buộc "dùng tên nhất quán" vào prompt hoặc thêm công cụ gộp tên theo yêu cầu người dùng |
-| **Nhân vật xuất hiện nhiều** | Ít mục có `appearance_count >= 5` | Nhiều mục xuất hiện cao xuyên arc | Nên cân nhắc nâng cấp lên hồ sơ nhân vật chính (kênh thăng cấp giai đoạn 3) |
-| **Có sử dụng kết quả recent_cast không** | Khi Writer viết nhân vật cũ, trường `characters` của `commit_chapter` chứa tên đã có trong ledger | Writer phát minh lại tên đã có (xuất hiện "Bác Châu A" và "Bác Châu B") | recent_cast chưa được tiêu thụ — kiểm tra phần "tính liên tục nhân vật phụ" trong writer.md |
-
-### Xác minh luồng dữ liệu (đầu cuối)
-
-Sau 5 chương:
-1. `cat meta/cast_ledger.json` phải không rỗng (trừ khi mỗi chương chỉ dùng nhân vật chính)
-2. Nếu Writer đã giới thiệu "Bác Châu" ở chương 1:
-   - `cast_ledger` phải có mục `Bác Châu`, `appearance_count=1`
-3. Nếu chương 5 viết thêm về Bác Châu:
-   - `Bác Châu.appearance_count=2`, `last_seen_chapter=5`
-4. Trong `meta/sessions/agents/writer-*.jsonl` của chương 5, giá trị trả về của `novel_context` phải có Bác Châu trong `episodic_memory.recent_cast`
-5. Nếu bước trên thấy có mà Writer không sử dụng (nhân vật Bác Châu viết ra không khớp với chương 1) — đây là vấn đề prompt
-
-### Hiện chưa có chẩn đoán tự động (nhưng snapshot đã được tải)
-
-`diag.Snapshot.CastLedger` đã được đọc trong `Load()`, các quy tắc có thể tiêu thụ trực tiếp — nhưng hiện chưa có quy tắc nào được viết. Việc xác minh vẫn phải dùng lệnh `jq` thủ công ở trên.
-
-Các quy tắc chẩn đoán có thể bổ sung sau (danh sách ứng viên):
-- `CastBriefRoleMissing`: Cảnh báo khi tỷ lệ thiếu > 50%
-- `CastBloat`: Cảnh báo khi số mục > số chương × 0.8
-- `CastPromotionCandidate`: appearance_count ≥ 5 và xuất hiện xuyên arc → đề xuất thăng cấp
-
-Chưa chốt ngưỡng ngay — đợi có dữ liệu truyện dài thực tế, xem phân phối thực rồi mới định. Bản thân code quy tắc chỉ cần 30-50 dòng.
+Nếu chương 1 giới thiệu “Bác Châu” và chương 5 dùng lại, thì `episodic_memory.recent_cast` mà `novel_context` trả về ở lần sau phải chứa Bác Châu cùng lời giới thiệu lần đầu. Thấy rồi mà chính văn vẫn đổi tên hoặc trôi định vị là do Writer không tiêu thụ ngữ cảnh; nếu view bị thiếu thì kiểm tra `facts.characters` và `facts.cast_intros` trong `meta/chapter_records/*.json` tương ứng.
 
 ---
 
@@ -146,14 +114,10 @@ Nếu trong jsonl thấy Writer gọi novel_context nhiều lần trống, hoặ
 Khi chạy truyện 100+ chương, nếu bất kỳ điều nào dưới đây xảy ra hãy dừng lại để kiểm tra:
 
 - [ ] CompassDrift kích hoạt và kéo dài qua 2 arc mà không được giải quyết
-- [ ] Số mục cast_ledger > số chương đã hoàn thành × 0.8
-- [ ] Tỷ lệ điền brief_role trong cast_ledger < 30%
 - [ ] Cùng một nhân vật xuất hiện với tên nghi ngờ trùng ("Bác Lý" / "Lý chưởng quầy" cùng tồn tại)
 - [ ] Writer viết chương mới mà không đọc nhân vật cũ đã có trong recent_cast (phát minh lại)
-- [ ] Trong phiên Coordinator xuất hiện ≥ 5 lần gọi novel_context trống liên tiếp
+- [ ] Trong phiên Worker xuất hiện ≥ 5 lần gọi novel_context trống liên tiếp
 - [ ] Sau khi commit bất kỳ chương nào, `meta/checkpoints.jsonl` không có step `commit_chapter` tương ứng
-
-4 điều đầu là chỉ số sức khỏe của các cơ chế mới; 3 điều sau là sự ổn định của các cơ chế đã có.
 
 ---
 

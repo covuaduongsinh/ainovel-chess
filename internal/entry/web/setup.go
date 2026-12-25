@@ -48,7 +48,7 @@ type setupRequest struct {
 
 // newSetupMux xây dựng mux cho giai đoạn thiết lập lần đầu: trang thiết lập + API danh mục + API lưu.
 // Sau khi lưu thành công thì ghi vào done, để RunWeb chuyển sang bàn làm việc chính thức.
-func newSetupMux(configPath string, done chan<- struct{}) *http.ServeMux {
+func newSetupMux(done chan<- struct{}) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -86,10 +86,7 @@ func newSetupMux(configPath string, done chan<- struct{}) *http.ServeMux {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		path := configPath
-		if path == "" {
-			path = bootstrap.DefaultConfigPath()
-		}
+		path := bootstrap.DefaultConfigPath()
 		if err := bootstrap.SaveConfig(path, cfg); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
@@ -118,7 +115,7 @@ func buildSetupConfig(req setupRequest) (bootstrap.Config, error) {
 	}
 
 	// Claude Code: dựng provider giao thức anthropic trỏ proxy nội bộ + danh mục model
-	// + preset tự-chọn cân bằng (Opus cho Writer/Architect, Sonnet cho Coordinator/Editor).
+	// + preset tự-chọn cân bằng (Opus cho Writer/Architect, Sonnet cho Editor).
 	// Model để trống thì dùng mặc định cân bằng.
 	if req.Provider == bootstrap.ClaudeCodeProvider {
 		model := strings.TrimSpace(req.Model)

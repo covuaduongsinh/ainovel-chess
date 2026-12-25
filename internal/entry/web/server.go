@@ -23,7 +23,6 @@ type Server struct {
 	bundle  assets.Bundle
 	version string
 
-	ask      *askUserBridge
 	cocreate *coCreateBridge
 	jobs     *jobRegistry // tác vụ nền có thể hủy như import/simulate
 
@@ -40,9 +39,7 @@ func newServer(eng *host.Host, cfg bootstrap.Config, bundle assets.Bundle, versi
 		version: version,
 		jobs:    newJobRegistry(),
 	}
-	s.ask = newAskUserBridge(s.hub)
 	s.cocreate = newCoCreateBridge(s, s.hub)
-	eng.AskUser().SetHandler(s.ask.handler)
 	s.routes()
 	return s
 }
@@ -123,7 +120,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/steer", s.handleSteer)
 	s.mux.HandleFunc("POST /api/continue", s.handleContinue)
 	s.mux.HandleFunc("POST /api/abort", s.handleAbort)
-	s.mux.HandleFunc("POST /api/answer", s.handleAnswer)
+	s.mux.HandleFunc("POST /api/advance", s.handleAdvance)
+	s.mux.HandleFunc("POST /api/reopen", s.handleReopen)
+	s.mux.HandleFunc("POST /api/sync", s.handleSync)
 	s.mux.HandleFunc("POST /api/dossier/draft", s.handleDossierDraft)
 
 	// Mô hình / mức độ suy luận
@@ -197,6 +196,8 @@ type metaResponse struct {
 	// ExportBase là đường dẫn base gợi ý cho hộp thoại xuất: {thư-mục-dự-án}/{tên-thư-mục}
 	// (không hậu tố; file trùng tên thư mục chứa). Frontend điền sẵn vào ô đường dẫn.
 	ExportBase string `json:"exportBase"`
+	// ImportHint nhắc lần nhập truyện còn dở (rỗng nếu không có).
+	ImportHint string `json:"importHint,omitempty"`
 }
 
 func (s *Server) handleMeta(w http.ResponseWriter, _ *http.Request) {
@@ -205,6 +206,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, _ *http.Request) {
 		Version:    s.version,
 		Dir:        dir,
 		ExportBase: filepath.Join(dir, filepath.Base(dir)),
+		ImportHint: s.eng.ImportResumeHint(),
 	})
 }
 

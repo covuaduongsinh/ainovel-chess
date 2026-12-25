@@ -40,7 +40,13 @@ func Command(argv []string) int {
 		return 2
 	}
 
-	cfg, err := bootstrap.LoadConfig(*configPath)
+	// Khi -config của eval trỏ tới file riêng thì nạp theo một file duy nhất (tái lập được, không bị toàn cục/dự án trên máy làm bẩn);
+	// bỏ trống thì đi hợp nhất hai tầng toàn cục + dự án mặc định.
+	loadConfig := bootstrap.LoadConfig
+	if strings.TrimSpace(*configPath) != "" {
+		loadConfig = func() (bootstrap.Config, error) { return bootstrap.LoadConfigFile(*configPath) }
+	}
+	cfg, err := loadConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "eval: tải cấu hình thất bại: %v\n", err)
 		return 2
@@ -93,7 +99,7 @@ func Command(argv []string) int {
 		if variantName == "" {
 			runs := make([]RunResult, 0, *repeat)
 			for i := 1; i <= *repeat; i++ {
-				bundle := assets.Load(style)
+				bundle := assets.Load(style, assets.LoadOptions{}) // thuần tích hợp sẵn, baseline xác định, không bị ghi đè cục bộ làm bẩn
 				dir := runDir(*outDir, c.ID, ArmSingle, i, *repeat)
 				res := runOne(cfg, bundle, c, dir, *timeout, progressW)
 				res.Arm, res.Repeat = ArmSingle, i
@@ -107,14 +113,14 @@ func Command(argv []string) int {
 		runs := make([]RunResult, 0, *repeat*2)
 		deltas := make([]Delta, 0, *repeat)
 		for i := 1; i <= *repeat; i++ {
-			baseBundle := assets.Load(style)
+			baseBundle := assets.Load(style, assets.LoadOptions{})
 			baseDir := runDir(*outDir, c.ID, ArmBaseline, i, *repeat)
 			base := runOne(cfg, baseBundle, c, baseDir, *timeout, progressW)
 			base.Arm, base.Repeat = ArmBaseline, i
 			runs = append(runs, RunResult{Arm: ArmBaseline, Repeat: i, Result: base})
 			fmt.Fprintf(os.Stderr, "  → baseline#%d %s\n", i, base.Outcome)
 
-			varBundle := assets.Load(style)
+			varBundle := assets.Load(style, assets.LoadOptions{})
 			if err := applyVariant(&varBundle, variantPrompts); err != nil {
 				fmt.Fprintf(os.Stderr, "eval: ghi đè variant thất bại: %v\n", err)
 				return 2
@@ -194,6 +200,12 @@ func loadVariant(dir string) (map[string]string, error) {
 
 func applyVariant(b *assets.Bundle, prompts map[string]string) error {
 	for file, raw := range prompts {
+		// voice.md là cửa variant riêng của tầng văn phong: chỉ thay đoạn văn phong, khuôn giao thức giữ nguyên,
+		// việc lắp ráp vẫn đi cùng đường BuildWriterPrompt (docs/voice-layer.md §3.6).
+		if file == "voice.md" {
+			b.OverrideVoice(raw)
+			continue
+		}
 		if err := b.OverridePrompt(file, raw); err != nil {
 			return err
 		}

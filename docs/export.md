@@ -18,7 +18,7 @@ Export **hợp nhất các bản thảo chương đã hoàn thành** (đọc t�
 thành một hay nhiều file hoàn chỉnh. Đặc điểm cốt lõi:
 
 - **Chỉ đọc.** Không gọi LLM, không đổi trạng thái store. Có thể lấy "sản phẩm giai đoạn hiện
-  tại" **bất kỳ lúc nào** giữa chừng viết, không ảnh hưởng Coordinator đang chạy — đây là một
+  tại" **bất kỳ lúc nào** giữa chừng viết, không ảnh hưởng engine đang chạy — đây là một
   *khả năng ngang* (đối xứng với `imp/` nhập truyện).
 - **Ghi nguyên tử.** Mỗi file được ghi qua temp + `fsync` + `rename` (`atomicWrite`), tránh file
   rác khi bị ngắt giữa chừng.

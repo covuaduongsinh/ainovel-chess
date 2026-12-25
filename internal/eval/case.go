@@ -33,7 +33,7 @@ const defaultDeltaRatio = 0.3
 type Case struct {
 	ID            string   `json:"id"`
 	Category      string   `json:"category"`       // tầng đánh giá: smoke/workflow/quality/longform/recovery/steering
-	Role          string   `json:"role,omitempty"` // nhân vật được kiểm thử: writer/architect/editor/coordinator (trực giao với Category)
+	Role          string   `json:"role,omitempty"` // nhân vật được kiểm thử: writer/architect/editor (trực giao với Category)
 	Description   string   `json:"description,omitempty"`
 	Prompt        string   `json:"prompt"`                   // yêu cầu sáng tác của người dùng
 	Style         string   `json:"style,omitempty"`          // ghi đè phong cách cấu hình

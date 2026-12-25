@@ -1,12 +1,12 @@
 package web
 
 import (
+	"log/slog"
 	"sync"
 
 	"github.com/voocel/ainovel-cli/assets"
 	"github.com/voocel/ainovel-cli/internal/bootstrap"
 	"github.com/voocel/ainovel-cli/internal/host"
-	"github.com/voocel/ainovel-cli/internal/logger"
 )
 
 // sessionManager quản lý vòng đời của "phiên dự án" đang mở trong Web: tại một thời điểm chỉ có
@@ -16,26 +16,22 @@ import (
 // host.Host cố tình là vỏ mỏng gắn cứng một thư mục suốt vòng đời; mọi logic "chuyển dự án" nằm ở
 // tầng này, không đụng vào package host.
 type sessionManager struct {
-	swap       *swapHandler
-	cfg        bootstrap.Config
-	bundle     assets.Bundle
-	version    string
-	configPath string
-	root       string // thư mục cha chứa các dự án (mặc định là cha của cfg.OutputDir)
+	swap    *swapHandler
+	cfg     bootstrap.Config
+	version string
+	root    string // thư mục cha chứa các dự án (mặc định là cha của cfg.OutputDir)
 
 	mu       sync.Mutex
 	cur      *Server
-	curClean func() // dọn dẹp phiên hiện tại (đóng hub + Close host + đóng log)
+	curClean func() // dọn dẹp phiên hiện tại (đóng hub + Close host)
 }
 
-func newSessionManager(swap *swapHandler, cfg bootstrap.Config, bundle assets.Bundle, version, configPath, root string) *sessionManager {
+func newSessionManager(swap *swapHandler, cfg bootstrap.Config, version, root string) *sessionManager {
 	return &sessionManager{
-		swap:       swap,
-		cfg:        cfg,
-		bundle:     bundle,
-		version:    version,
-		configPath: configPath,
-		root:       root,
+		swap:    swap,
+		cfg:     cfg,
+		version: version,
+		root:    root,
 	}
 }
 
@@ -48,15 +44,18 @@ func (sm *sessionManager) open(dir string) error {
 
 	pcfg := sm.cfg
 	pcfg.OutputDir = dir
-	clean := logger.SetupFile(dir, "web.log", false)
+	// Tài sản văn phong nạp theo từng dự án: <thư mục sách>/style/ ghi đè được giọng văn của riêng cuốn đó.
+	bundle := assets.Load(pcfg.Style, assets.DefaultLoadOptions(dir))
 
-	eng, err := host.New(pcfg, sm.bundle)
+	eng, err := host.New(pcfg, bundle, host.WithFileLog("web.log", false))
 	if err != nil {
-		clean()
 		return err
 	}
+	if logErr := eng.FileLogError(); logErr != nil {
+		slog.Warn("không dùng được log ra tệp", "module", "web", "err", logErr)
+	}
 
-	srv := newServer(eng, pcfg, sm.bundle, sm.version)
+	srv := newServer(eng, pcfg, bundle, sm.version)
 	srv.sm = sm
 	go srv.hub.run()
 
@@ -68,7 +67,6 @@ func (sm *sessionManager) open(dir string) error {
 		srv.hub.wait()
 		srv.hub.dropAllClients()
 		eng.Close()
-		clean()
 	}
 	sm.swap.set(srv.handler())
 	return nil

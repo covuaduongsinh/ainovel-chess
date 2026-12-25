@@ -1,8 +1,6 @@
 package host
 
 import (
-	"time"
-
 	"github.com/voocel/agentcore"
 	"github.com/voocel/ainovel-cli/internal/utils"
 )
@@ -12,19 +10,14 @@ import (
 // - DeltaToolCall chỉ trích trường và xuất cho các công cụ có nội dung dài đã biết (như draft_chapter.content); tham số JSON của các công cụ khác đều bị bỏ
 func (o *observer) handleSubagentDelta(p *agentcore.ProgressPayload) {
 	if p.DeltaKind != agentcore.DeltaToolCall {
+		o.updateModelState(p.Agent, "Sinh phản hồi")
 		o.emitStreamDelta(p.Delta, false)
 		return
 	}
 	if p.Tool == "" {
 		return // Tên công cụ chưa sẵn sàng, thử lại delta tiếp theo
 	}
-
-	// Khi nhận diện tên công cụ qua luồng, phát sớm sự kiện TOOL đang tiến hành,
-	// để spinner bao phủ toàn bộ giai đoạn LLM sinh
-	// (nếu không, "đang tiến hành" của các công cụ như draft_chapter chỉ hiển thị trong vài chục ms của Execute thực sự).
-	// Khi ProgressToolStart thực sự đến nơi, nhận ra toolStarts đã có record, chỉ bổ sung summary.
-	o.ensureSubagentToolStarted(p.Agent, p.Tool)
-	o.updateToolCallSummaryFromDelta(p.Agent, p.Tool, p.Delta)
+	o.updateModelState(p.Agent, "Sinh "+p.Tool)
 
 	cur, ok := o.streamExtractors[p.Agent]
 	// Sau khi args của cùng lần gọi công cụ đã đóng (hit } cấp đỉnh), vẫn có thể nhận được trailing delta:
@@ -64,32 +57,6 @@ func (o *observer) handleSubagentDelta(p *agentcore.ProgressPayload) {
 	}
 }
 
-func (o *observer) handleCoordinatorToolDelta(ev agentcore.Event) {
-	msg, ok := ev.Message.(agentcore.Message)
-	if !ok {
-		return
-	}
-	call, ok := latestToolCall(msg)
-	if !ok || call.Name == "" {
-		return
-	}
-	if call.Name == "subagent" {
-		o.ensureCoordinatorDispatchStarted(call)
-		o.updateCoordinatorDispatchSummaryFromDelta(ev.Delta)
-		return
-	}
-	o.ensureCoordinatorToolStarted(call.Name)
-	o.updateToolCallSummaryFromDelta("coordinator", call.Name, ev.Delta)
-}
-
-func latestToolCall(msg agentcore.Message) (agentcore.ToolCall, bool) {
-	calls := msg.ToolCalls()
-	if len(calls) == 0 {
-		return agentcore.ToolCall{}, false
-	}
-	return calls[len(calls)-1], true
-}
-
 func (o *observer) emitStreamDelta(delta string, thinking bool) {
 	if delta == "" {
 		return
@@ -103,54 +70,9 @@ func (o *observer) emitStreamDelta(delta string, thinking bool) {
 	o.streamLastByte = delta[len(delta)-1]
 }
 
-// ensureSubagentToolStarted đăng ký sớm một lần gọi TOOL đang tiến hành cho agent khi lần đầu nhận diện tool_call
-// qua luồng, để spinner của luồng sự kiện bao phủ giai đoạn "LLM sinh tham số tool_call theo luồng"
-// (thường chiếm 99% tổng thời gian gọi). args lúc này chưa hoàn chỉnh, tạm dùng tên công cụ thuần làm
-// summary; đến khi ProgressToolStart thực sự đến sẽ bổ sung summary kèm tham số.
-func (o *observer) ensureSubagentToolStarted(agent, tool string) {
-	if agent == "" || tool == "" {
-		return
-	}
-	if _, ok := o.toolStarts[agent]; ok {
-		return // Đã có lần gọi đang tiến hành, idempotent
-	}
-	o.resetStreamArgLabel(agent, tool)
-	id := nextEventID()
-	o.toolStarts[agent] = &activeCall{
-		id:      id,
-		start:   time.Now(),
-		summary: tool, // Dùng tên công cụ thuần trước, khi ProgressToolStart đến có thể cập nhật thành tool(chương N)
-		depth:   1,
-	}
-	o.emitAndLog(Event{
-		ID:       id,
-		Time:     time.Now(),
-		Category: "TOOL",
-		Agent:    agent,
-		Summary:  tool,
-		Level:    "info",
-		Depth:    1,
-	})
-	o.updateAgent(agent, func(a *agentState) {
-		a.state = "working"
-		a.tool = tool
-	})
-	o.emitFallbackStreamHeader(tool)
-}
-
-func (o *observer) resetStreamArgLabel(agent, tool string) {
-	key := streamArgKey(agent, tool)
-	delete(o.streamArgPrefixes, key)
-	delete(o.streamArgLabels, key)
-}
-
 // emitFallbackStreamHeader bổ sung một dòng ✻ tiêu đề vào bảng luồng cho các công cụ chưa cấu hình extractor.
-// Ba đường dẫn đều phải gọi để đảm bảo nhất quán:
-//  1. ensureSubagentToolStarted —— subagent tool args theo luồng (DeltaToolCall)
-//  2. handleToolUpdate ProgressToolStart —— subagent tool args không theo luồng
-//  3. handleToolStart —— công cụ của chính coordinator
-//
-// Thiếu bất kỳ đường nào, cùng một công cụ sẽ "gọi từ writer có ✻, gọi từ coordinator không có ✻" hoặc ngược lại.
+// Header của công cụ nội dung dài do extractor xuất theo luồng tham số; các công cụ khác được
+// bổ sung khi ProgressToolStart tới.
 func (o *observer) emitFallbackStreamHeader(tool string) {
 	if _, has := toolDisplays[tool]; has {
 		return // Đã có extractor, header do extractor tự xuất
@@ -166,23 +88,17 @@ func (o *observer) emitFallbackStreamHeader(tool string) {
 // tiền tố này sẽ đi đường renderAgentBlock để render (icon + label highlight + đường kẻ phân cách),
 // nếu không sẽ rơi vào đường khối chính văn dùng màu mặc định terminal, header trông như văn bản thường không nổi bật.
 func streamHeaderFallback(tool string) string {
-	label := tool
-	switch tool {
-	case "ask_user":
-		label = "Hỏi người dùng"
-	}
-	return "✻ " + label
+	return "✻ " + tool
 }
 
 // streamClear thông báo TUI bắt đầu một streamRound mới, đồng thời reset trạng thái liên quan đến ngăn cách đoạn.
 // Về mặt logic round mới là "stream rỗng", nếu không lần emit đầu tiên của extractor tiếp theo sẽ bổ sung nhầm dòng trống đầu.
 //
-// streamThinking phải được reset cùng: emitStreamDelta dùng streamThinking để theo dõi liên gọi
-// xem đoạn trước có phải thinking không. Trong round mới chưa xuất bất kỳ nội dung nào,
-// lần emit(thinking=false) tiếp theo không nên chèn ThinkingSep nữa.
-// Nếu không fallback header (như ✻ đọc chương) sẽ bị \x02 chiếm đầu,
-// HasPrefix("✻") của renderStreamContent không khớp, toàn đoạn rơi vào đường chính văn
-// rồi bị ThinkingSep cắt thành đoạn thinking, màu title bị vẽ thành màu thinking.
+// Bắt buộc đặt lại cả streamThinking: emitStreamDelta dùng streamThinking theo dõi xuyên các lần gọi
+// xem đoạn trước có phải suy nghĩ không. Vòng mới chưa xuất nội dung nào thì lần emit(thinking=false) kế tiếp
+// không nên chèn ThinkingSep nữa. Nếu không, header dự phòng (như ✻ Đọc chương) sẽ bị \x02
+// chiếm đầu, HasPrefix("✻") của renderStreamContent không khớp, cả đoạn rơi vào đường chính văn
+// rồi lại bị ThinkingSep cắt thành đoạn suy nghĩ, màu tiêu đề bị vẽ thành màu suy nghĩ.
 func (o *observer) streamClear() {
 	o.emitC()
 	o.streamHasContent = false

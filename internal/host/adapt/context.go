@@ -39,10 +39,16 @@ func loadStoryBible(st *store.Store, styleHint string) (*storyBible, error) {
 	}
 
 	b := &storyBible{
-		NovelName:  progress.NovelName,
-		Layered:    progress.Layered,
-		StyleHint:  styleHint,
-		Completed:  make(map[int]bool, len(progress.CompletedChapters)),
+		Layered:   progress.Layered,
+		StyleHint: styleHint,
+		Completed: make(map[int]bool, len(progress.CompletedChapters)),
+	}
+	book, err := st.Book.Load()
+	if err != nil {
+		return nil, fmt.Errorf("đọc thông tin tác phẩm: %w", err)
+	}
+	if book != nil {
+		b.NovelName = book.Title
 	}
 	for _, ch := range progress.CompletedChapters {
 		b.Completed[ch] = true

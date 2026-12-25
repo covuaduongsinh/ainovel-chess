@@ -1,12 +1,47 @@
 package tui
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/voocel/ainovel-cli/internal/host"
 )
 
+func TestStartCommandLoadsPromptFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outline files")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "story outline.md")
+	want := "Thiết lập thế giới\n\nĐại cương tập một"
+	if err := os.WriteFile(path, []byte("  "+want+"  "), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewModel(nil, "")
+	cmd, ok := parseSlashCommand("/start " + path)
+	if !ok {
+		t.Fatal("/start should parse as slash command")
+	}
+	prompt, err := prepareFileStart(cmd.args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prompt != want {
+		t.Fatalf("prompt = %q, want full file content", prompt)
+	}
+	next, startCmd := m.handleSlashCommand(cmd)
+	got := next.(Model)
+	if startCmd == nil || !got.starting || got.mode != modeRunning {
+		t.Fatalf("start state = mode %v, starting %v, cmd %v", got.mode, got.starting, startCmd)
+	}
+}
+
 func TestEnterStartingSwitchesToWorkbenchImmediately(t *testing.T) {
-	m := NewModel(nil, nil, "")
+	m := NewModel(nil, "")
 	m.width = 120
 	m.height = 40
 	m.resizeTextarea()
@@ -34,9 +69,83 @@ func TestEnterStartingSwitchesToWorkbenchImmediately(t *testing.T) {
 	}
 }
 
+func TestStartupFailureStaysInWorkbench(t *testing.T) {
+	m := NewModel(nil, "")
+	m.width = 120
+	m.height = 40
+	m.resizeTextarea()
+	m.updateViewportSize()
+
+	m.enterStarting("Viết một truyện huyền huyễn phương Đông dài")
+
+	next, _ := m.handleStartResultMsg(startResultMsg{err: errors.New("Tài khoản model chưa kích hoạt")})
+	got := next.(Model)
+	if got.mode != modeRunning {
+		t.Fatalf("sau khi khởi động thất bại mode = %v, want modeRunning", got.mode)
+	}
+	if got.starting {
+		t.Fatal("khởi động thất bại thì starting phải được đặt lại")
+	}
+	if got.snapshot.IsRunning {
+		t.Fatal("khởi động thất bại thì snapshot không được còn hiện đang chạy")
+	}
+	if !strings.Contains(got.textarea.Placeholder, "Khởi động thất bại") {
+		t.Fatalf("placeholder = %q", got.textarea.Placeholder)
+	}
+	if len(got.events) == 0 || got.events[len(got.events)-1].Category != "ERROR" {
+		t.Fatalf("bàn làm việc phải giữ sự kiện lỗi khởi động: %+v", got.events)
+	}
+}
+
+// Hồi quy issue #125: giai đoạn khởi động Host chưa vào running (chuẩn hóa quy tắc/phân xử khởi động đều trước đó),
+// gói snapshot thật trả về không được làm bàn làm việc hiện "rảnh", nếu không việc khởi động đang chạy trông như bị treo.
+func TestStartingSnapshotShowsStartingNotIdle(t *testing.T) {
+	m := NewModel(nil, "")
+	m.width = 120
+	m.height = 40
+	m.resizeTextarea()
+	m.updateViewportSize()
+
+	m.enterStarting("Viết một truyện huyền huyễn phương Đông dài")
+
+	next, _, handled := m.handleRuntimeMsg(snapshotMsg(host.UISnapshot{RuntimeState: "idle"}))
+	if !handled {
+		t.Fatal("snapshotMsg phải được handleRuntimeMsg xử lý")
+	}
+	got := next.(Model)
+	if got.snapshot.RuntimeState != "starting" {
+		t.Fatalf("trạng thái chạy giai đoạn khởi động = %q, want starting", got.snapshot.RuntimeState)
+	}
+	if !got.snapshot.IsRunning {
+		t.Fatal("giai đoạn khởi động không được hiện đã dừng")
+	}
+	if label := snapshotRuntimeStateLabel(got.snapshot.RuntimeState); label != "Đang khởi động" {
+		t.Fatalf("nhãn thanh bên = %q, want Đang khởi động", label)
+	}
+}
+
+// Khởi động kết thúc (thành công hay thất bại) thì starting đặt lại, snapshot phản ánh đúng Host trở lại.
+func TestSnapshotResumesTruthAfterStartingCleared(t *testing.T) {
+	m := NewModel(nil, "")
+	m.width = 120
+	m.height = 40
+	m.resizeTextarea()
+	m.updateViewportSize()
+
+	m.enterStarting("Viết một truyện huyền huyễn phương Đông dài")
+	failed, _ := m.handleStartResultMsg(startResultMsg{err: errors.New("Tài khoản model chưa kích hoạt")})
+	m = failed.(Model)
+
+	next, _, _ := m.handleRuntimeMsg(snapshotMsg(host.UISnapshot{RuntimeState: "idle"}))
+	got := next.(Model)
+	if got.snapshot.RuntimeState != "idle" {
+		t.Fatalf("khởi động xong phải hiển thị đúng thực tế, got %q", got.snapshot.RuntimeState)
+	}
+}
+
 func TestApplyStartupPromptEventTruncatesSummaryButKeepsDetail(t *testing.T) {
-	m := NewModel(nil, nil, "")
-	prompt := strings.Repeat("s", maxPromptEventRunes+50)
+	m := NewModel(nil, "")
+	prompt := strings.Repeat("s", maxPromptEventCols+50)
 
 	m.applyStartupPromptEvent(prompt)
 
@@ -47,11 +156,28 @@ func TestApplyStartupPromptEventTruncatesSummaryButKeepsDetail(t *testing.T) {
 	if ev.Detail != prompt {
 		t.Fatalf("detail should keep full prompt, got len=%d want=%d", len([]rune(ev.Detail)), len([]rune(prompt)))
 	}
-	maxSummaryRunes := len([]rune("Yêu cầu sáng tác: ")) + maxPromptEventRunes
+	maxSummaryRunes := len([]rune("Yêu cầu sáng tác: ")) + maxPromptEventCols
 	if got := len([]rune(ev.Summary)); got > maxSummaryRunes {
 		t.Fatalf("summary runes = %d, want <= %d", got, maxSummaryRunes)
 	}
 	if !strings.HasSuffix(ev.Summary, "...") {
 		t.Fatalf("summary should be truncated with ellipsis, got %q", ev.Summary)
+	}
+}
+
+func TestStreamFlushTimerRunsOnlyForPendingData(t *testing.T) {
+	m := NewModel(nil, "")
+	next, cmd, handled := m.handleRuntimeMsg(streamDeltaMsg("nội dung"))
+	if !handled || cmd == nil {
+		t.Fatal("delta stream phải khởi động một lần làm mới")
+	}
+	got := next.(Model)
+	if !got.streamDirty || !got.flushPending {
+		t.Fatal("delta stream phải đánh dấu chờ làm mới")
+	}
+	next, cmd, handled = got.handleRuntimeMsg(streamFlushTickMsg{})
+	got = next.(Model)
+	if !handled || cmd != nil || got.streamDirty || got.flushPending {
+		t.Fatal("làm mới xong timer phải dừng")
 	}
 }

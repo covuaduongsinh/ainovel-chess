@@ -18,6 +18,12 @@ const sentinel = "dem-tuyet-nhan-vat-chinh-vach-tran-am-muu-kinh-thien-cua-phan-
 func writeSession(t *testing.T, rel string, msgs []agentcore.Message) string {
 	t.Helper()
 	dir := t.TempDir()
+	writeSessionAt(t, dir, rel, msgs)
+	return dir
+}
+
+func writeSessionAt(t *testing.T, dir, rel string, msgs []agentcore.Message) {
+	t.Helper()
 	path := filepath.Join(dir, "meta", "sessions", rel)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -34,7 +40,6 @@ func writeSession(t *testing.T, rel string, msgs []agentcore.Message) string {
 	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	return dir
 }
 
 func commitCall(chapterRaw string) agentcore.Message {
@@ -57,7 +62,7 @@ func errResult(msg string) agentcore.Message {
 // commit_chapter gây vòng lặp xác thực. Kiểm tra export có phát hiện được, và nội dung tiểu thuyết không lọt ra.
 func TestExport_DeathLoopShape(t *testing.T) {
 	var msgs []agentcore.Message
-	// Một đoạn văn bản lập kế hoạch coordinator thuần túy (<4KB, bỏ qua session_compact), phải bị khử nhận dạng.
+	// Một đoạn văn bản thuần túy do Worker xuất ra (<4KB, bỏ qua session_compact), phải bị khử nhận dạng.
 	msgs = append(msgs, agentcore.Message{
 		Role:    agentcore.RoleAssistant,
 		Content: []agentcore.ContentBlock{agentcore.TextBlock(sentinel)},
@@ -68,7 +73,7 @@ func TestExport_DeathLoopShape(t *testing.T) {
 		msgs = append(msgs, errResult("InputValidationError: chapter must be int"))
 	}
 
-	dir := writeSession(t, "coordinator.jsonl", msgs)
+	dir := writeSession(t, filepath.Join("agents", "writer-ch07.jsonl"), msgs)
 	s := store.NewStore(dir)
 	rep, rc := Diagnose(s)
 	out := string(RenderExport(rep, rc))
@@ -97,7 +102,7 @@ func TestExport_DeathLoopShape(t *testing.T) {
 // TestExport_NumberVsStringArg chứng minh projection vô hướng và chuỗi có thể phân biệt kiểu:
 // chapter:7 (số) giữ nguyên là 7, chapter:"7" (chuỗi) giữ nguyên là "7".
 func TestExport_NumberVsStringArg(t *testing.T) {
-	intDir := writeSession(t, "coordinator.jsonl", []agentcore.Message{commitCall(`7`)})
+	intDir := writeSession(t, filepath.Join("agents", "writer-ch07.jsonl"), []agentcore.Message{commitCall(`7`)})
 	si := store.NewStore(intDir)
 	repInt, rcInt := Diagnose(si)
 	outInt := string(RenderExport(repInt, rcInt))
@@ -136,7 +141,7 @@ func TestProjectValue_ProseArgRedacted(t *testing.T) {
 
 // TestWriteExport_WritesFile chứng minh đường dẫn hàm thuần túy: không phụ thuộc TUI, ghi vào đường dẫn tương đối cố định.
 func TestWriteExport_WritesFile(t *testing.T) {
-	dir := writeSession(t, "coordinator.jsonl", []agentcore.Message{commitCall(`"7"`), errResult("boom")})
+	dir := writeSession(t, filepath.Join("agents", "writer-ch07.jsonl"), []agentcore.Message{commitCall(`"7"`), errResult("boom")})
 	s := store.NewStore(dir)
 
 	rep, rc := Diagnose(s)
@@ -161,11 +166,11 @@ func TestWriteExport_WritesFile(t *testing.T) {
 
 // TestRedactMessage_DupSha chứng minh cùng một đoạn văn bản xuất hiện nhiều lần tạo ra cùng sha (tín hiệu vòng lặp).
 func TestRedactMessage_DupSha(t *testing.T) {
-	a := redactMessage("coordinator", agentcore.Message{
+	a := redactMessage("writer-ch07", agentcore.Message{
 		Role:    agentcore.RoleAssistant,
 		Content: []agentcore.ContentBlock{agentcore.TextBlock(sentinel)},
 	})
-	b := redactMessage("coordinator", agentcore.Message{
+	b := redactMessage("writer-ch07", agentcore.Message{
 		Role:    agentcore.RoleAssistant,
 		Content: []agentcore.ContentBlock{agentcore.TextBlock(sentinel)},
 	})

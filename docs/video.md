@@ -91,7 +91,7 @@ screenplay/storyboard/animation/imageprompt/videoprompt), `StyleHint` (gợi ý 
 `OutDir` (mặc định `{novelDir}/video/`), `Overwrite`.
 
 - **Ghi nguyên tử** (temp + fsync + rename) — output có thể nằm ngoài `store.Dir()`.
-- **guardExclusive**: job dài, không chạy chồng Coordinator; Web hủy qua `POST /api/job/cancel`,
+- **guardExclusive**: job dài, không chạy chồng engine sáng tác; Web hủy qua `POST /api/job/cancel`,
   TUI hủy bằng `Esc`.
 - **Fail-soft theo chương**: một chương lỗi (parse/rỗng) chỉ bị bỏ qua, các chương khác vẫn chạy.
 - **Resume incremental**: không `--overwrite` thì bỏ qua file đã tồn tại — chạy lại chỉ bù phần thiếu.

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -92,17 +93,16 @@ func summarize(dir, slug string) ProjectSummary {
 		sum.Chapters = len(p.CompletedChapters)
 		sum.TotalChaps = p.TotalChapters
 		sum.Words = p.TotalWordCount
-		if name := strings.TrimSpace(p.NovelName); name != "" {
-			sum.Name = name
-		}
 	}
 
-	// Tên sách: NovelName → dòng đầu premise.md → tên thư mục.
-	if sum.Name == slug {
-		if premise, err := s.Outline.LoadPremise(); err == nil && premise != "" {
-			if name := domain.ExtractNovelNameFromPremise(premise); name != "" {
-				sum.Name = name
-			}
+	// Tên sách: meta/book.json → novel_name của dự án cũ → dòng đầu premise.md → tên thư mục.
+	if book, err := s.Book.Load(); err == nil && book != nil {
+		sum.Name = book.Title
+	} else if name := legacyNovelName(dir); name != "" {
+		sum.Name = name
+	} else if premise, err := s.Outline.LoadPremise(); err == nil {
+		if name := premiseTitle(premise); name != "" {
+			sum.Name = name
 		}
 	}
 
@@ -118,6 +118,63 @@ func summarize(dir, slug string) ProjectSummary {
 	}
 
 	return sum
+}
+
+// legacyNovelName đọc tên sách mà dự án định dạng cũ còn lưu trong meta/progress.json (chưa di chuyển sang book.json).
+func legacyNovelName(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "meta", "progress.json"))
+	if err != nil {
+		return ""
+	}
+	var legacy struct {
+		NovelName string `json:"novel_name"`
+	}
+	if json.Unmarshal(data, &legacy) != nil {
+		return ""
+	}
+	return strings.TrimSpace(legacy.NovelName)
+}
+
+// premiseTitle trích tên truyện từ dòng đầu premise "# Tên truyện" (có thể bọc «»).
+// Mô hình đôi khi chép lại placeholder trong prompt, các giá trị đó coi như chưa có tên.
+func premiseTitle(premise string) string {
+	for raw := range strings.SplitSeq(premise, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "# ") {
+			return ""
+		}
+		name := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "# ")), "«»\"")
+		switch name {
+		case "Tên truyện", "Tên truyện thật", "Tên ví dụ", "Tiền đề câu chuyện":
+			return ""
+		}
+		return name
+	}
+	return ""
+}
+
+// renameBook đổi tên trong meta/book.json. Dự án chưa có book.json chỉ được tạo khi đã vào giai đoạn viết
+// (dự án định dạng cũ); dự án còn đang hoạch định sẽ do save_book đặt tên, không tạo dữ liệu giả.
+func renameBook(s *Store, name string) error {
+	book, err := s.Book.Load()
+	if err != nil {
+		return err
+	}
+	if book == nil {
+		p, err := s.Progress.Load()
+		if err != nil {
+			return err
+		}
+		if p == nil || (p.Phase != domain.PhaseWriting && p.Phase != domain.PhaseComplete) {
+			return nil
+		}
+		book = &domain.BookMetadata{Synopsis: name}
+	}
+	book.Title = name
+	return s.Book.Save(*book)
 }
 
 // reservedNames là các tên thư mục bị cấm trên Windows (không phân biệt hoa thường).
@@ -186,7 +243,7 @@ func requireProject(dir string) error {
 	return nil
 }
 
-// Rename đổi tên dự án theo cả hai vế cho khớp nhau: tên sách hiển thị trong meta/progress.json
+// Rename đổi tên dự án theo cả hai vế cho khớp nhau: tên sách hiển thị trong meta/book.json
 // và tên thư mục trên đĩa. Dự án chưa bắt đầu (chưa có progress.json) chỉ đổi thư mục — cố tình
 // không tạo progress.json giả, vì như vậy dự án sẽ bị coi nhầm là đã bắt đầu viết.
 // Trả về đường dẫn thư mục sau khi đổi (có thể trùng đường dẫn cũ nếu slug không đổi).
@@ -200,13 +257,8 @@ func Rename(dir, newName string) (string, error) {
 		return "", fmt.Errorf("tên dự án không được để trống")
 	}
 
-	s := NewStore(dir)
-	if p, err := s.Progress.Load(); err != nil {
+	if err := renameBook(NewStore(dir), name); err != nil {
 		return "", err
-	} else if p != nil {
-		if err := s.Progress.SetNovelName(name); err != nil {
-			return "", err
-		}
 	}
 
 	slug := Slugify(name)

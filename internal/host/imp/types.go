@@ -1,49 +1,60 @@
-// Package imp thực hiện việc nhập và suy ngược các chương tiểu thuyết từ bên ngoài.
+// Package imp triển khai đường ống nhập ngữ nghĩa nhiều giai đoạn cho tiểu thuyết bên ngoài (docs/import-pipeline.md).
 //
-// Ý tưởng cốt lõi: dùng LLM suy ngược foundation + sự kiện từng chương, tái sử dụng
-// bộ ba nguyên tử của công cụ save_foundation / commit_chapter để lưu trữ. Sau khi nhập xong,
-// trạng thái store tương đương với "viết xong N chương rồi crash"; phía gọi chỉ cần gọi host.Resume()
-// là có thể tiếp tục viết liền mạch.
-//
-// Không đi qua Coordinator: nhập là replay xác định, không thuộc phạm vi ra quyết định của LLM;
-// để Coordinator can thiệp chỉ tạo thêm bất định. Gói này gọi trực tiếp LLM client + công cụ.
+// Mô hình chịu trách nhiệm hiểu ngữ nghĩa mở, code chịu trách nhiệm tọa độ, độ phủ, kiểu, hash, thứ tự và tính lũy đẳng;
+// mọi sản phẩm ngữ nghĩa được xác minh xong trong workspace độc lập (meta/import/) rồi mới phát hành vào trạng thái sách chính thức.
+// Hành động kế tiếp chỉ suy ra từ artifact (NextAction), không lưu enum giai đoạn dễ trôi lệch, khôi phục không phụ thuộc from=N.
 package imp
 
 import "time"
 
-// Chapter là một chương đơn sau khi phân tách.
-type Chapter struct {
-	Title   string
-	Content string
-}
-
-// Options kiểm soát hành vi nhập.
+// Options điều khiển một lần nhập. Khi khôi phục các trường có thể rỗng, suy ra trực tiếp từ workspace đang hoạt động và Intent đã lưu.
 type Options struct {
-	// SourcePath bắt buộc. Đường dẫn tệp txt/md đơn lẻ.
-	SourcePath string
-
-	// ResumeFrom tùy chọn. Bắt đầu nhập từ chương N; 0 / 1 nghĩa là từ đầu.
-	// Nếu > 1, sẽ bỏ qua việc suy ngược Foundation (coi như đã lưu rồi).
-	ResumeFrom int
+	SourcePath      string // bắt buộc khi nhập mới; có thể rỗng khi khôi phục
+	AutoConfirm     bool   // --yes: tự động chấp nhận phân tách sau khi qua kiểm tra độ phủ
+	StoryResolution string // --story=open|closed: chỉ chọn sẵn khi synthesis trả về uncertain
+	ContinueAfter   bool   // --continue: không tạo Hold hoàn tất nhập
+	Guidance        string // --guide: chỉ dẫn phân tách bằng ngôn ngữ tự nhiên, lưu vào workspace sẽ tự làm phân tách cũ mất khớp và nhận diện lại
+	// AcceptSegmentation: xác nhận thủ công tường minh sau khi xem trước trên TUI (y). Cho qua một lần phân tách hiện tại, không ghi intent;
+	// khác với --yes: --yes là ủy quyền mù khi chưa xem trước, không cho qua phân tách có ghi chú dung lỗi (Notes), còn y là phán quyết sau khi đã xem.
+	AcceptSegmentation bool
 }
 
-// Stage biểu thị giai đoạn hiện tại của luồng nhập.
+// intent trích từ Options phần ủy quyền của người dùng cần lưu bền.
+func (o Options) intent() Intent {
+	return Intent{
+		Version:             workspaceSchemaVersion,
+		AutoConfirm:         o.AutoConfirm,
+		StoryResolution:     o.StoryResolution,
+		ContinueAfterImport: o.ContinueAfter,
+	}
+}
+
+// Stage biểu thị giai đoạn hiện tại của luồng nhập, chỉ dùng để hiển thị UI, không phải nguồn sự thật khi khôi phục (RFC §14.1).
 type Stage string
 
 const (
-	StageSplitting  Stage = "splitting"
-	StageFoundation Stage = "foundation"
-	StageChapter    Stage = "chapter"
-	StageDone       Stage = "done"
-	StageError      Stage = "error"
+	StageIngesting            Stage = "ingesting"
+	StageSegmenting           Stage = "segmenting"
+	StageAwaitingConfirmation Stage = "awaiting_confirmation"
+	StageAnalyzing            Stage = "analyzing"
+	StageSynthesizing         Stage = "synthesizing"
+	StageAwaitingStoryStatus  Stage = "awaiting_story_status"
+	StageValidating           Stage = "validating"
+	StagePublishing           Stage = "publishing"
+	StageDone                 Stage = "done"
+	StageError                Stage = "error"
 )
 
-// Event là sự kiện tiến độ được phát ra bên ngoài từ luồng nhập.
+// Event là sự kiện tiến độ được phát ra bên ngoài từ luồng nhập. Event là hình chiếu, không tham gia khôi phục.
 type Event struct {
-	Time    time.Time
-	Stage   Stage
-	Current int    // số chương hiện tại ở giai đoạn chapter; bằng 0 ở các giai đoạn khác
-	Total   int    // tổng số chương
-	Message string // mô tả dễ đọc cho người dùng
-	Err     error  // được đính kèm khi StageError
+	Time      time.Time
+	Stage     Stage
+	Current   int       // tiến độ chương/khoảng
+	Total     int       // tổng số
+	Message   string    // mô tả dễ đọc cho người dùng
+	Level     string    // ""=tiến độ thường; "warn"=trạng thái cảnh báo như lùi thử lại/hỏi lại do kiểm tra không đạt
+	Key       string    // khác rỗng thì UI cập nhật tại chỗ các sự kiện liên tiếp cùng Key (vd 7 lần lùi thử lại đổi trên một dòng), khớp cơ chế ID của bảng sự kiện
+	RetryAt   time.Time // khác zero = hạn chót của lần thử lại kế tiếp; UI đếm ngược từng giây theo đó, tới hạn thì xóa (request đã đang chạy)
+	Err       error     // được đính kèm khi StageError
+	Continued bool      // Host đặt khi StageDone: đã tự động tiếp sức khởi động Engine chưa (--continue × auto)
 }

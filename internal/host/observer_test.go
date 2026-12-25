@@ -5,35 +5,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/voocel/agentcore"
 )
-
-func TestParseSubagentResultError(t *testing.T) {
-	cases := []struct {
-		name   string
-		result string
-		want   string
-	}{
-		{"empty", ``, ""},
-		{"object form", `{"error":"unknown agent \"writer2\""}`, `unknown agent "writer2"`},
-		{"object empty error field", `{"error":""}`, ""},
-		{"bare string - invalid params", `"Invalid parameters: provide exactly one mode (agent+task, tasks, or chain)"`, "Invalid parameters: provide exactly one mode (agent+task, tasks, or chain)"},
-		{"bare string - background", `"background mode requires agent + task"`, "background mode requires agent + task"},
-		{"bare string - parallel cap", `"Too many parallel tasks (5). Max is 3."`, "Too many parallel tasks (5). Max is 3."},
-		{"bare string - normal result not flagged", `"Chapter committed"`, ""},
-		{"success object not flagged", `{"chapter":1,"status":"ok"}`, ""},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := parseSubagentResultError(json.RawMessage(c.result))
-			if got != c.want {
-				t.Fatalf("parseSubagentResultError(%q) = %q, want %q", c.result, got, c.want)
-			}
-		})
-	}
-}
 
 func testObserver(events *[]Event) *observer {
 	return &observer{
@@ -45,45 +19,10 @@ func testObserver(events *[]Event) *observer {
 		agents:              make(map[string]*agentState),
 		lastThinkingByAgent: make(map[string]string),
 		dispatchStarts:      make(map[string]*activeCall),
+		modelStarts:         make(map[string]*activeCall),
 		toolStarts:          make(map[string]*activeCall),
 		streamExtractors:    make(map[string]*agentExtractor),
-		streamArgPrefixes:   make(map[string]string),
-		streamArgLabels:     make(map[string]string),
 		retryEvents:         make(map[string]string),
-	}
-}
-
-func TestObserverRetryEventsUpdateSameLine(t *testing.T) {
-	var events []Event
-	o := testObserver(&events)
-
-	o.handle(agentcore.Event{
-		Type: agentcore.EventRetry,
-		RetryInfo: &agentcore.RetryInfo{
-			Attempt:    1,
-			MaxRetries: 7,
-			Delay:      2 * time.Second,
-			Err:        errors.New("server 500"),
-		},
-	})
-	o.handle(agentcore.Event{
-		Type: agentcore.EventRetry,
-		RetryInfo: &agentcore.RetryInfo{
-			Attempt:    2,
-			MaxRetries: 7,
-			Delay:      4 * time.Second,
-			Err:        errors.New("server 500 again"),
-		},
-	})
-
-	if len(events) != 2 {
-		t.Fatalf("events = %d, want 2 raw update events", len(events))
-	}
-	if events[0].ID == "" || events[1].ID != events[0].ID {
-		t.Fatalf("retry events should share ID for TUI in-place update: %+v", events)
-	}
-	if !strings.Contains(events[1].Summary, "Thử lại (2/7") {
-		t.Fatalf("summary = %q, want updated retry count", events[1].Summary)
 	}
 }
 
@@ -99,7 +38,8 @@ func TestObserverSubagentRetryEventsUpdateSameLinePerAgent(t *testing.T) {
 				Agent:      "writer",
 				Attempt:    i,
 				MaxRetries: 7,
-				Message:    "stream failed",
+				Message:    "stream read error: INTERNAL_ERROR; received from peer [network, openai]",
+				Meta:       json.RawMessage(`{"retry_delay_ms":2000}`),
 			},
 		})
 	}
@@ -110,189 +50,162 @@ func TestObserverSubagentRetryEventsUpdateSameLinePerAgent(t *testing.T) {
 	if events[0].ID == "" || events[1].ID != events[0].ID {
 		t.Fatalf("writer retry events should share ID: %+v", events)
 	}
+	// Summary không nhúng độ trễ tĩnh (UI đếm ngược theo RetryAt); độ trễ mang dưới dạng thời hạn, ảnh chụp tĩnh để lại trong Detail cho log.
 	if events[1].Agent != "writer" || !strings.Contains(events[1].Summary, "Thử lại (2/7)") {
-		t.Fatalf("event = %+v, want writer retry 2/7", events[1])
+		t.Fatalf("event = %+v, want writer retry 2/7 without inline delay", events[1])
+	}
+	if events[1].RetryAt.IsZero() || !strings.Contains(events[1].Detail, "Thử lại (2/7，sau 2s)") {
+		t.Fatalf("event = %+v, want RetryAt deadline + static delay in Detail", events[1])
+	}
+	if events[1].Kind != "network" {
+		t.Fatalf("event kind = %q, want network", events[1].Kind)
 	}
 }
 
-func TestObserverSubagentToolDeltaUpdatesSaveFoundationType(t *testing.T) {
+func TestRetryProgressDelayRequiresReportedDelay(t *testing.T) {
+	p := &agentcore.ProgressPayload{Attempt: 3, MaxRetries: 7}
+	if got := retryProgressDelay(p); got != 0 {
+		t.Fatalf("unreported delay = %s, want 0", got)
+	}
+	p.Meta = json.RawMessage(`{"retry_delay_ms":4500}`)
+	if got := retryProgressDelay(p); got.String() != "4.5s" {
+		t.Fatalf("reported delay = %s, want 4.5s", got)
+	}
+}
+
+func TestErrorKindFromFlattenedMessage(t *testing.T) {
+	tests := []struct {
+		message string
+		want    string
+	}{
+		{message: "tool argument validation failed: invalid JSON", want: "tool_validation"},
+		{message: "bad_response_status_code: Too many concurrent requests [provider, HTTP 500, openai]", want: "overloaded"},
+	}
+	for _, tt := range tests {
+		if got := errorKind(nil, tt.message); got != tt.want {
+			t.Fatalf("errorKind(%q) = %q, want %q", tt.message, got, tt.want)
+		}
+	}
+}
+
+func TestObserverDispatchErrorUpdatesSingleEventWithDetail(t *testing.T) {
 	var events []Event
 	o := testObserver(&events)
 
+	o.dispatchStart("architect_long", "Hoạch định tiểu thuyết dài", "Cần sinh đề cương phân tầng")
+	runErr := errors.New("stream read error: INTERNAL_ERROR; received from peer [network, openai]")
+	o.dispatchFinish("architect_long", runErr)
+
+	if len(events) != 2 {
+		t.Fatalf("start + failed update chỉ được có 2 sự kiện gốc, got %d: %+v", len(events), events)
+	}
+	start, failed := events[0], events[1]
+	if !strings.Contains(start.Detail, "Cần sinh đề cương phân tầng") || !strings.Contains(start.Detail, "Hoạch định tiểu thuyết dài") {
+		t.Fatalf("Log bắt đầu DISPATCH phải giữ đủ lý do và nhiệm vụ: %+v", start)
+	}
+	if failed.ID != start.ID || failed.Category != "DISPATCH" || !failed.Failed || failed.Level != "error" {
+		t.Fatalf("Thất bại phải cập nhật tại chỗ DISPATCH: start=%+v failed=%+v", start, failed)
+	}
+	if failed.Detail != runErr.Error() || failed.Kind != "network" || !strings.Contains(failed.Summary, "INTERNAL_ERROR") {
+		t.Fatalf("DISPATCH phải mang lỗi đầy đủ và phân loại: %+v", failed)
+	}
+}
+
+func TestObserverSeparatesModelResponseFromToolExecution(t *testing.T) {
+	var events []Event
+	o := testObserver(&events)
+
+	o.handleWorkerEvent("writer", agentcore.Event{Type: agentcore.EventTurnStart})
+	o.handleThinkingProgress(agentcore.Event{Progress: &agentcore.ProgressPayload{
+		Agent: "writer", Thinking: "Đang phân tích kế hoạch chương",
+	}})
 	o.handleSubagentDelta(&agentcore.ProgressPayload{
 		Kind:      agentcore.ProgressToolDelta,
-		Agent:     "architect_long",
-		Tool:      "save_foundation",
+		Agent:     "writer",
+		Tool:      "draft_chapter",
 		DeltaKind: agentcore.DeltaToolCall,
-		Delta:     `{"type":"premise","content":"# Tên truyện`,
+		Delta:     `{"chapter":11,"content":"Chương mười một`,
 	})
-
-	if len(events) < 2 {
-		t.Fatalf("events = %d, want start + summary update", len(events))
-	}
-	if events[0].Category != "TOOL" || events[0].Summary != "save_foundation" || events[0].Depth != 1 {
-		t.Fatalf("start event = %+v", events[0])
-	}
-	if events[1].ID != events[0].ID || events[1].Summary != "save_foundation[premise]" {
-		t.Fatalf("summary update = %+v, start = %+v", events[1], events[0])
-	}
-}
-
-func TestObserverSubagentToolDeltaUpdatesSaveFoundationTypeAcrossChunks(t *testing.T) {
-	var events []Event
-	o := testObserver(&events)
-
-	for _, delta := range []string{`{"ty`, `pe":"premise","content":"# Tên truyện`} {
-		o.handleSubagentDelta(&agentcore.ProgressPayload{
-			Kind:      agentcore.ProgressToolDelta,
-			Agent:     "architect_long",
-			Tool:      "save_foundation",
-			DeltaKind: agentcore.DeltaToolCall,
-			Delta:     delta,
-		})
-	}
-
-	var summaries []string
-	for _, ev := range events {
-		summaries = append(summaries, ev.Summary)
-	}
-	if !strings.Contains(strings.Join(summaries, "\n"), "save_foundation[premise]") {
-		t.Fatalf("summaries = %v, want save_foundation[premise]", summaries)
-	}
-}
-
-func TestObserverCoordinatorToolDeltaStartsToolLoading(t *testing.T) {
-	var events []Event
-	o := testObserver(&events)
-	msg := agentcore.Message{
-		Role: agentcore.RoleAssistant,
-		Content: []agentcore.ContentBlock{
-			agentcore.ToolCallBlock(agentcore.ToolCall{
-				ID:   "call_1",
-				Name: "novel_context",
-			}),
-		},
-	}
-
-	o.handleMessageUpdate(agentcore.Event{
-		Type:      agentcore.EventMessageUpdate,
-		Message:   msg,
-		Delta:     `{"chapter":`,
-		DeltaKind: agentcore.DeltaToolCall,
-	})
-
-	if len(events) != 1 {
-		t.Fatalf("events = %d, want 1", len(events))
-	}
-	if events[0].Category != "TOOL" || events[0].Agent != "coordinator" || events[0].Summary != "novel_context" {
-		t.Fatalf("event = %+v", events[0])
-	}
-	if !events[0].Running() {
-		t.Fatalf("event should be running: %+v", events[0])
-	}
-}
-
-func TestObserverEventErrorClosesEarlyToolLoading(t *testing.T) {
-	var events []Event
-	o := testObserver(&events)
-	msg := agentcore.Message{
-		Role: agentcore.RoleAssistant,
-		Content: []agentcore.ContentBlock{
-			agentcore.ToolCallBlock(agentcore.ToolCall{
-				ID:   "call_1",
-				Name: "novel_context",
-			}),
-		},
-	}
-
-	o.handleMessageUpdate(agentcore.Event{
-		Type:      agentcore.EventMessageUpdate,
-		Message:   msg,
-		Delta:     `{"chapter":`,
-		DeltaKind: agentcore.DeltaToolCall,
-	})
-	o.handle(agentcore.Event{Type: agentcore.EventError, Err: errors.New("stream failed")})
 
 	if len(events) != 3 {
-		t.Fatalf("events = %d, want start + failed finish + error: %+v", len(events), events)
+		t.Fatalf("events = %d, want MODEL start + two state updates", len(events))
 	}
-	if events[1].ID != events[0].ID || events[1].FinishedAt.IsZero() || !events[1].Failed {
-		t.Fatalf("finish event = %+v, start = %+v", events[1], events[0])
+	if events[0].Category != "MODEL" || events[0].Summary != "Chờ mô hình" || !events[0].Running() {
+		t.Fatalf("model start = %+v", events[0])
 	}
-	if events[2].Category != "ERROR" {
-		t.Fatalf("error event = %+v", events[2])
+	if events[1].ID != events[0].ID || events[1].Summary != "Đang suy nghĩ" {
+		t.Fatalf("thinking update = %+v", events[1])
+	}
+	if events[2].ID != events[0].ID || events[2].Summary != "Sinh draft_chapter" {
+		t.Fatalf("generation update = %+v", events[2])
+	}
+	if len(o.toolStarts) != 0 {
+		t.Fatal("Khi đang sinh tham số công cụ thì không được bắt đầu tính giờ TOOL")
+	}
+
+	o.handleWorkerEvent("writer", agentcore.Event{
+		Type:    agentcore.EventMessageEnd,
+		Message: agentcore.Message{Role: agentcore.RoleAssistant},
+	})
+	o.handleToolUpdate(agentcore.Event{Progress: &agentcore.ProgressPayload{
+		Kind: agentcore.ProgressToolStart, Agent: "writer", Tool: "draft_chapter",
+		Args: json.RawMessage(`{"chapter":11}`),
+	}})
+	o.handleToolUpdate(agentcore.Event{Progress: &agentcore.ProgressPayload{
+		Kind: agentcore.ProgressToolEnd, Agent: "writer", Tool: "draft_chapter",
+	}})
+
+	if len(events) != 6 {
+		t.Fatalf("events = %d, want MODEL finish + TOOL start/finish", len(events))
+	}
+	modelEnd, toolStart, toolEnd := events[3], events[4], events[5]
+	if modelEnd.ID != events[0].ID || modelEnd.Summary != "Mô hình phản hồi" || modelEnd.FinishedAt.IsZero() {
+		t.Fatalf("model end = %+v", modelEnd)
+	}
+	if toolStart.Category != "TOOL" || toolStart.Summary != "draft_chapter(chương11)" || !toolStart.Running() {
+		t.Fatalf("tool start = %+v", toolStart)
+	}
+	if toolEnd.ID != toolStart.ID || toolEnd.FinishedAt.IsZero() {
+		t.Fatalf("tool end = %+v", toolEnd)
 	}
 }
 
-func TestObserverCoordinatorSubagentDeltaMergesWithExecStart(t *testing.T) {
+func TestObserverToolErrorUpdatesSingleToolEventWithFullDetail(t *testing.T) {
 	var events []Event
 	o := testObserver(&events)
-	msg := agentcore.Message{
-		Role: agentcore.RoleAssistant,
-		Content: []agentcore.ContentBlock{
-			agentcore.ToolCallBlock(agentcore.ToolCall{
-				ID:   "call_1",
-				Name: "subagent",
-			}),
-		},
-	}
+	fullError := "tool argument validation failed: unexpected end of JSON input\nraw args: " +
+		`{"chapter":1,"summary":"` + strings.Repeat("Tần Việt phát hiện manh mối trong tài liệu", 30) + "<TAIL>"
 
-	o.handleMessageUpdate(agentcore.Event{
-		Type:      agentcore.EventMessageUpdate,
-		Message:   msg,
-		Delta:     `{"agent":"writer","task":"Tiếp tục"}`,
-		DeltaKind: agentcore.DeltaToolCall,
+	o.handleToolUpdate(agentcore.Event{
+		Type: agentcore.EventToolExecUpdate,
+		Progress: &agentcore.ProgressPayload{
+			Kind:  agentcore.ProgressToolStart,
+			Agent: "writer",
+			Tool:  "edit_chapter",
+		},
 	})
-	args, err := json.Marshal(map[string]any{"agent": "writer", "task": "Tiếp tục"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	o.handleToolStart(agentcore.Event{
-		Type: agentcore.EventToolExecStart,
-		Tool: "subagent",
-		Args: args,
+	o.handleToolUpdate(agentcore.Event{
+		Type: agentcore.EventToolExecUpdate,
+		Progress: &agentcore.ProgressPayload{
+			Kind:    agentcore.ProgressToolError,
+			Agent:   "writer",
+			Tool:    "edit_chapter",
+			Message: fullError,
+		},
 	})
 
 	if len(events) != 2 {
-		t.Fatalf("events = %d, want start + summary update: %+v", len(events), events)
+		t.Fatalf("start + failed update chỉ được có 2 sự kiện gốc, got %d: %+v", len(events), events)
 	}
-	if events[0].Category != "DISPATCH" || events[0].Summary != "subagent" {
-		t.Fatalf("dispatch start = %+v", events[0])
+	start, failed := events[0], events[1]
+	if failed.ID == "" || failed.ID != start.ID || !failed.Failed || failed.Category != "TOOL" || failed.Level != "error" {
+		t.Fatalf("Sự kiện thất bại phải cập nhật tại chỗ dòng TOOL: start=%+v failed=%+v", start, failed)
 	}
-	if events[1].ID != events[0].ID || events[1].Summary != "writer（Tiếp tục）" {
-		t.Fatalf("dispatch update = %+v, start = %+v", events[1], events[0])
+	if !strings.Contains(failed.Summary, "tool argument validation failed") ||
+		!strings.Contains(failed.Detail, fullError) || !strings.Contains(failed.Detail, "<TAIL>") {
+		t.Fatalf("Sự kiện thất bại phải giữ cả tóm tắt UI lẫn chi tiết log đầy đủ: %+v", failed)
 	}
-}
-
-func TestObserverCoordinatorSubagentDeltaUpdatesDispatchSummary(t *testing.T) {
-	var events []Event
-	o := testObserver(&events)
-	msg := agentcore.Message{
-		Role: agentcore.RoleAssistant,
-		Content: []agentcore.ContentBlock{
-			agentcore.ToolCallBlock(agentcore.ToolCall{
-				ID:   "call_1",
-				Name: "subagent",
-			}),
-		},
-	}
-
-	for _, delta := range []string{`{"agent":"wr`, `iter","task":"Tiếp tục"}`} {
-		o.handleMessageUpdate(agentcore.Event{
-			Type:      agentcore.EventMessageUpdate,
-			Message:   msg,
-			Delta:     delta,
-			DeltaKind: agentcore.DeltaToolCall,
-		})
-	}
-
-	if len(events) != 2 {
-		t.Fatalf("events = %d, want start + summary update: %+v", len(events), events)
-	}
-	if events[0].Category != "DISPATCH" || events[0].Summary != "subagent" {
-		t.Fatalf("dispatch start = %+v", events[0])
-	}
-	if events[1].ID != events[0].ID || events[1].Summary != "writer（Tiếp tục）" {
-		t.Fatalf("dispatch update = %+v, start = %+v", events[1], events[0])
+	if len(failed.Summary) >= len(failed.Detail) {
+		t.Fatalf("UI Summary phải ngắn hơn Detail đầy đủ: summary=%d detail=%d", len(failed.Summary), len(failed.Detail))
 	}
 }

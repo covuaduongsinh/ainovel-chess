@@ -1,14 +1,17 @@
 package bootstrap
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/voocel/agentcore/llm"
 	"github.com/voocel/ainovel-cli/internal/errs"
 	"github.com/voocel/ainovel-cli/internal/models"
+	"github.com/voocel/ainovel-cli/internal/notify"
 	"github.com/voocel/ainovel-cli/internal/utils"
 )
 
@@ -19,8 +22,7 @@ const DefaultContextWindow = 200000
 // 0.85 là giá trị kinh nghiệm, để lại 15% không gian đầu cho "prompt vòng tiếp theo + kết quả tool lớn",
 // đồng thời cho phép mô hình cửa sổ lớn nén chủ động ở 85%, tránh chờ đầy mới nén dưới cửa sổ danh nghĩa 1M (vùng suy giảm chú ý).
 //
-// Không phơi bày cho người dùng cấu hình: cùng nguồn gốc với context_window đã xóa —
-// trong kiến trúc đa mô hình, để người dùng vặn núm số qua lại không bằng cố định một giá trị hợp lý trong code.
+// Tỷ lệ nén không phơi bày cho người dùng cấu hình; người dùng chỉ cấu hình context_window thực của từng mô hình.
 const CompactRatio = 0.85
 
 // MinCompactReserve là giới hạn dưới của ReserveTokens. Mô hình cửa sổ nhỏ (như qwen3:8b 32k cục bộ)
@@ -47,11 +49,11 @@ func CompactReserveTokens(window int) int {
 
 // ProviderConfig định nghĩa thông tin xác thực của một nhà cung cấp LLM.
 type ProviderConfig struct {
-	Type    string   `json:"type,omitempty"`     // loại giao thức API (openai/anthropic/gemini), chỉ định khi dùng proxy tùy chỉnh
-	API     string   `json:"api,omitempty"`      // endpoint giao thức OpenAI: chat (mặc định) / responses
-	APIKey  string   `json:"api_key,omitempty"`  // khóa API
-	BaseURL string   `json:"base_url,omitempty"` // API Base URL
-	Models  []string `json:"models,omitempty"`   // danh sách mô hình tùy chọn, hiển thị khi TUI chuyển đổi
+	Type    string        `json:"type,omitempty"`     // loại giao thức API (openai/anthropic/gemini), chỉ định khi dùng proxy tùy chỉnh
+	API     string        `json:"api,omitempty"`      // endpoint giao thức OpenAI: chat (mặc định) / responses
+	APIKey  string        `json:"api_key,omitempty"`  // khóa API
+	BaseURL string        `json:"base_url,omitempty"` // API Base URL
+	Models  []ModelConfig `json:"models,omitempty"`   // danh sách mô hình tùy chọn, hiển thị khi TUI chuyển đổi
 	// ExtraBody chuyển tiếp các tham số bổ sung cho mỗi yêu cầu của provider (như temperature/top_p/min_p/
 	// presence_penalty, hoặc khóa đặc thù của nhà sản xuất như chat_template_kwargs của nvidia để bật think).
 	// Phía tương thích OpenAI sẽ hợp nhất từng chữ vào thân yêu cầu (tức quy ước extra_body); giá trị do người dùng tự chịu trách nhiệm.
@@ -59,6 +61,85 @@ type ProviderConfig struct {
 	// Extra chuyển tiếp cấu hình cấp provider (litellm.ProviderConfig.Extra), dùng cho HTTP
 	// headers, user_agent, anthropic_beta và các tùy chọn client/tầng truyền tải.
 	Extra map[string]any `json:"extra,omitempty"`
+	// StreamIdleTimeout là watchdog cho stream bị treo: quá khoảng thời gian này không nhận được chunk nào thì ngắt stream
+	// (chuỗi Go duration, ví dụ "900s" / "15m"). Để trống mặc định 5m — giới hạn trên hợp lý cho dịch vụ đám mây;
+	// suy luận chậm tự dựng như LocalAI/ollama có thể mất hơn 5 phút mới ra chunk đầu, chỉ cần nới theo từng provider,
+	// không làm yếu việc phát hiện treo của các kênh khác (#79).
+	StreamIdleTimeout string `json:"stream_idle_timeout,omitempty"`
+}
+
+// ModelConfig mô tả một mô hình có thể chuyển đổi dưới một provider và cửa sổ ngữ cảnh tùy chọn của nó.
+// Để tương thích cấu hình cũ, có thể đọc từ chuỗi JSON ("model-name") hoặc từ đối tượng;
+// khi ghi lại luôn chuẩn hóa thành dạng đối tượng.
+type ModelConfig struct {
+	Name          string `json:"name"`
+	ContextWindow int    `json:"context_window,omitempty"`
+	// JSONSchema là khai báo ba trạng thái cho đầu ra có cấu trúc gốc (response_format json_schema):
+	// không cấu hình = phán đoán theo năng lực cấp mô hình của provider adapter; true = người dùng khai báo endpoint/mô hình
+	// có hỗ trợ (bị từ chối thì báo nguyên lỗi, không âm thầm hạ cấp); false = buộc dùng prompt contract.
+	// Năng lực của proxy tùy chỉnh và cổng tổng hợp lấy theo khai báo của người dùng, chương trình không dò.
+	JSONSchema *bool `json:"json_schema,omitempty"`
+}
+
+func (m *ModelConfig) UnmarshalJSON(data []byte) error {
+	var legacy string
+	if err := json.Unmarshal(data, &legacy); err == nil {
+		m.Name = legacy
+		m.ContextWindow = 0
+		m.JSONSchema = nil
+		return nil
+	}
+	type modelConfigAlias ModelConfig
+	var decoded modelConfigAlias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return fmt.Errorf("model config must be a string or object: %w", err)
+	}
+	*m = ModelConfig(decoded)
+	return nil
+}
+
+// ModelConfig trả về cấu hình tường minh của mô hình được chỉ định.
+func (pc ProviderConfig) ModelConfig(name string) (ModelConfig, bool) {
+	name = strings.TrimSpace(name)
+	for _, model := range pc.Models {
+		if strings.TrimSpace(model.Name) == name {
+			return model, true
+		}
+	}
+	return ModelConfig{}, false
+}
+
+// ModelJSONSchema trả về khai báo ba trạng thái json_schema của mô hình; không có trong models hoặc không cấu hình thì
+// trả về nil (phán đoán theo năng lực adapter).
+func (c Config) ModelJSONSchema(provider, model string) *bool {
+	if pc, ok := c.Providers[provider]; ok {
+		if mc, ok := pc.ModelConfig(model); ok {
+			return mc.JSONSchema
+		}
+	}
+	return nil
+}
+
+// defaultStreamIdleTimeout: trong kịch bản đầu ra dài + ngữ cảnh dài, các provider có suy luận
+// (mimo / deepseek-r1…) nếu phía server không stream reasoning delta trong pha suy nghĩ
+// thì cả luồng SSE sẽ im lặng. Watchdog mặc định của litellm là 2 phút, với chương viết dài thường
+// xuyên giết nhầm; 5 phút phủ được tuyệt đại đa số trường hợp đo thực tế (xem thống kê thời gian suy nghĩ plan→draft trong tasks/todo.md).
+const defaultStreamIdleTimeout = 5 * time.Minute
+
+// StreamIdleTimeoutValue phân tích thời gian chờ stream rảnh của provider; để trống thì dùng giá trị mặc định.
+func (pc ProviderConfig) StreamIdleTimeoutValue() (time.Duration, error) {
+	s := strings.TrimSpace(pc.StreamIdleTimeout)
+	if s == "" {
+		return defaultStreamIdleTimeout, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q (use Go duration like \"900s\" / \"15m\")", s)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("must be positive, got %q", s)
+	}
+	return d, nil
 }
 
 // RequiresAPIKey trả về provider này có cần cấu hình api_key tường minh không.
@@ -102,12 +183,17 @@ type RoleConfig struct {
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
-// knownRoles các tên vai được hỗ trợ.
+// knownRoles các tên vai có thể cấu hình. Arbiter hiện chưa mở cấu hình cấp vai,
+// dùng chung mô hình mặc định cấp cao nhất (host.arbiterModel dùng models.Default).
+// import_* là núm chọn bậc mô hình cho các hàm ngữ nghĩa khi nhập truyện (docs/import-pipeline.md §13.1):
+// không cấu hình thì rơi về architect, cấu hình thì có thể trỏ hàm thiên cơ học sang bậc rẻ hơn.
 var knownRoles = map[string]bool{
-	"coordinator": true,
-	"architect":   true,
-	"writer":      true,
-	"editor":      true,
+	"architect":         true,
+	"writer":            true,
+	"editor":            true,
+	"import_segment":    true,
+	"import_analyze":    true,
+	"import_synthesize": true,
 }
 
 // Config cấu hình ứng dụng tiểu thuyết.
@@ -131,11 +217,8 @@ type Config struct {
 	// Tham số sáng tác
 	Style string `json:"style,omitempty"`
 
-	// ContextWindow kích thước cửa sổ dùng để nén ngữ cảnh. Khi để trống (0) sẽ tự động giải quyết theo tên mô hình:
-	// registry trúng thì dùng cửa sổ thực của mô hình, không trúng thì dùng DefaultContextWindow dự phòng.
-	// Khi cấu hình tường minh thì ưu tiên áp dụng — dùng để chỉ định cửa sổ thực cho mô hình tùy chỉnh registry không tìm thấy,
-	// hoặc ghim mô hình cửa sổ lớn ở giá trị nhỏ hơn để kích hoạt nén sớm hơn (cửa sổ danh nghĩa 1M thường đã suy giảm chú ý ở 200k+).
-	// Chỉ ảnh hưởng ngưỡng nén, không thay đổi độ dài yêu cầu thực tế tới LLM API; giá trị cấu hình do người dùng tự chịu trách nhiệm.
+	// ContextWindow là cửa sổ ngữ cảnh toàn cục kiểu cũ, giữ làm phương án dự phòng tương thích đứng sau
+	// context_window riêng của từng mô hình. Chỉ ảnh hưởng ngưỡng nén, không thay đổi độ dài yêu cầu thực tế tới LLM API.
 	ContextWindow int `json:"context_window,omitempty"`
 
 	// Budget chính sách ngân sách chi phí cho mỗi cuốn sách; chỉ kích hoạt khi book_usd > 0.
@@ -150,6 +233,10 @@ type Config struct {
 	// Comic là cấu hình sinh ảnh cho tính năng truyện tranh; rỗng = chưa bật sinh ảnh
 	// (khung sẽ dùng ảnh giữ chỗ). Xem docs/comic.md.
 	Comic ComicConfig `json:"comic,omitzero"`
+
+	// DisableUpdateCheck tắt nhắc kiểm tra phiên bản mới lúc khởi động (mặc định bật). Việc kiểm tra chỉ đọc
+	// API công khai của GitHub Releases, kết quả cache trong thư mục cấu hình cục bộ, không gửi đi dữ liệu nào.
+	DisableUpdateCheck bool `json:"disable_update_check,omitempty"`
 }
 
 // Mặc định cho sinh ảnh truyện tranh. Cố ý chép giá trị thay vì import internal/imggen:
@@ -224,7 +311,7 @@ func (b BudgetConfig) Enabled() bool { return b.BookUSD > 0 }
 type NotifyConfig struct {
 	Enabled *bool    `json:"enabled,omitempty"` // mặc định true (kênh system dùng được mà không cần cấu hình)
 	Command string   `json:"command,omitempty"` // tùy chọn, khi cấu hình sẽ thay thế kênh system (push điện thoại đi qua đây)
-	Events  []string `json:"events,omitempty"`  // tùy chọn, lọc kind (run_end/repeat/budget), mặc định mở tất cả
+	Events  []string `json:"events,omitempty"`  // tùy chọn, lọc theo notify.Kinds; mặc định mở tất cả
 }
 
 // IsEnabled trả về cảnh báo có được kích hoạt không (mặc định true).
@@ -365,7 +452,7 @@ func (c *Config) ValidateBase() error {
 			return err
 		}
 		if !knownRoles[role] {
-			return fmt.Errorf("unknown role %q in roles config (valid: coordinator/architect/writer/editor): %w", role, errs.ErrConfig)
+			return fmt.Errorf("unknown role %q in roles config (valid: architect/writer/editor/import_segment/import_analyze/import_synthesize): %w", role, errs.ErrConfig)
 		}
 		if rc.Provider == "" || rc.Model == "" {
 			return fmt.Errorf("role %q must have both provider and model: %w", role, errs.ErrConfig)
@@ -405,8 +492,8 @@ func (c *Config) ValidateBase() error {
 		return err
 	}
 	for _, ev := range c.Notify.Events {
-		if !knownNotifyEvents[ev] {
-			return fmt.Errorf("unknown notify event %q (valid: run_end/repeat/budget): %w", ev, errs.ErrConfig)
+		if !notify.IsKnownKind(ev) {
+			return fmt.Errorf("unknown notify event %q (valid: %s): %w", ev, strings.Join(notify.Kinds(), "/"), errs.ErrConfig)
 		}
 	}
 
@@ -417,8 +504,6 @@ func (c *Config) ValidateBase() error {
 
 	return nil
 }
-
-var knownNotifyEvents = map[string]bool{"run_end": true, "repeat": true, "budget": true}
 
 func validateProviderConfigText(name string, pc ProviderConfig) error {
 	fields := []struct {
@@ -435,15 +520,30 @@ func validateProviderConfigText(name string, pc ProviderConfig) error {
 			return err
 		}
 	}
+	seenModels := make(map[string]bool, len(pc.Models))
 	for i, model := range pc.Models {
-		if err := validateConfigText(fmt.Sprintf("provider %q models[%d]", name, i), model); err != nil {
+		modelName := strings.TrimSpace(model.Name)
+		if err := validateConfigText(fmt.Sprintf("provider %q models[%d].name", name, i), model.Name); err != nil {
 			return err
+		}
+		if modelName == "" {
+			return fmt.Errorf("provider %q models[%d].name is required: %w", name, i, errs.ErrConfig)
+		}
+		if seenModels[modelName] {
+			return fmt.Errorf("provider %q has duplicate model %q: %w", name, modelName, errs.ErrConfig)
+		}
+		seenModels[modelName] = true
+		if model.ContextWindow < 0 {
+			return fmt.Errorf("provider %q model %q context_window must be >= 0: %w", name, modelName, errs.ErrConfig)
 		}
 	}
 	switch pc.API {
 	case "", "chat", "responses":
 	default:
 		return fmt.Errorf("provider %q api must be chat or responses: %w", name, errs.ErrConfig)
+	}
+	if _, err := pc.StreamIdleTimeoutValue(); err != nil {
+		return fmt.Errorf("provider %q stream_idle_timeout: %w: %w", name, err, errs.ErrConfig)
 	}
 	return nil
 }
@@ -538,18 +638,25 @@ func (c *Config) FillDefaults() {
 type ContextWindowSource string
 
 const (
-	CtxWindowConfig   ContextWindowSource = "config"   // context_window trong file cấu hình chỉ định tường minh
-	CtxWindowRegistry ContextWindowSource = "registry" // trúng baseline OpenRouter
-	CtxWindowDefault  ContextWindowSource = "default"  // dự phòng (proxy tùy chỉnh/mô hình chưa biết)
+	CtxWindowModelConfig ContextWindowSource = "model_config" // mục mô hình của provider chỉ định tường minh
+	CtxWindowConfig      ContextWindowSource = "config"       // context_window cấp cao nhất kiểu cũ chỉ định tường minh
+	CtxWindowRegistry    ContextWindowSource = "registry"     // trúng baseline OpenRouter
+	CtxWindowDefault     ContextWindowSource = "default"      // dự phòng (proxy tùy chỉnh/mô hình chưa biết)
 )
 
 // ResolveContextWindow giải quyết cửa sổ hợp lệ dùng để nén ngữ cảnh, theo thứ tự ưu tiên:
-//  1. ContextWindow > 0 trong file cấu hình → dùng trực tiếp (ưu tiên cao nhất, có thể vượt cửa sổ thực của mô hình)
-//  2. models.DefaultRegistry truy vấn theo tên mô hình (baseline OpenRouter + làm mới 24h)
-//  3. Dự phòng DefaultContextWindow (proxy tùy chỉnh / mô hình chưa biết)
+//  1. providers.<provider>.models[].context_window
+//  2. ContextWindow cấp cao nhất kiểu cũ (tương thích cấu hình sẵn có)
+//  3. models.DefaultRegistry truy vấn theo tên mô hình (baseline OpenRouter + làm mới 24h)
+//  4. Dự phòng DefaultContextWindow (proxy tùy chỉnh / mô hình chưa biết)
 //
 // Lưu ý: giá trị trả về chỉ dùng để tính ngưỡng nén, không thu hẹp độ dài yêu cầu thực tế tới LLM API.
-func (c Config) ResolveContextWindow(modelName string) (int, ContextWindowSource) {
+func (c Config) ResolveContextWindow(provider, modelName string) (int, ContextWindowSource) {
+	if pc, ok := c.Providers[strings.TrimSpace(provider)]; ok {
+		if model, found := pc.ModelConfig(modelName); found && model.ContextWindow > 0 {
+			return model.ContextWindow, CtxWindowModelConfig
+		}
+	}
 	if c.ContextWindow > 0 {
 		return c.ContextWindow, CtxWindowConfig
 	}
@@ -577,8 +684,10 @@ func (c Config) ResolveReasoningEffort(role string) string {
 func LogContextWindowChoice(role, model string, window int, source ContextWindowSource) {
 	attrs := []any{"module", "context", "role", role, "model", model, "window", window, "source", source}
 	switch source {
+	case CtxWindowModelConfig:
+		slog.Info("Cửa sổ ngữ cảnh (từ cấu hình mô hình của provider)", attrs...)
 	case CtxWindowDefault:
-		slog.Warn("Mô hình chưa được nhận dạng, dùng cửa sổ dự phòng (proxy tùy chỉnh hoặc OpenRouter chưa thu thập, có thể dùng context_window để chỉ định tường minh)", attrs...)
+		slog.Warn("Mô hình chưa được nhận dạng, dùng cửa sổ dự phòng (có thể chỉ định tường minh ở providers.<name>.models[].context_window)", attrs...)
 	case CtxWindowConfig:
 		slog.Info("Cửa sổ ngữ cảnh (từ context_window trong file cấu hình)", attrs...)
 	default:
@@ -606,7 +715,7 @@ func (c Config) CandidateModels(provider string) []string {
 
 	if pc, ok := c.Providers[provider]; ok {
 		for _, model := range pc.Models {
-			add(model)
+			add(model.Name)
 		}
 	}
 	if c.Provider == provider {

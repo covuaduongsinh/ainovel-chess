@@ -1,114 +1,240 @@
 package host
 
 import (
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/voocel/ainovel-cli/internal/domain"
+	"github.com/voocel/ainovel-cli/internal/revision"
 	storepkg "github.com/voocel/ainovel-cli/internal/store"
 )
 
-// buildResumePrompt sinh prompt ngắn dùng cho Resume và nhãn UI dựa trên sự thật.
-//
-// Ghi chú tái cấu trúc (2026-04-20): mọi quyết định "bước tiếp theo cụ thể nên làm gì" đã hạ xuống Host Flow Router.
-// Hàm này không còn thay Coordinator hoạch định hành động nữa, chỉ làm ba việc:
-//  1. Xét có cần khôi phục không (Phase=Complete hoặc không có Progress → trả về label rỗng nghĩa là tạo mới)
-//  2. Sinh label phù hợp hiển thị trên UI (kiểu "Khôi phục: thẩm định cuối cung chờ xử lý (V2 A3)")
-//  3. Truyền tường minh PendingSteer mà người dùng để lại trong lúc dừng cho Coordinator
-//
-// Trả về (prompt, label, error). label rỗng nghĩa là không có trạng thái khôi phục (nên đi tạo mới).
-func buildResumePrompt(store *storepkg.Store) (string, string, error) {
-	progress, err := store.Progress.Load()
-	if err != nil && !os.IsNotExist(err) {
-		return "", "", err
+// upgradeProject nâng dữ liệu dự án cũ lên định dạng hiện tại, và giao cùng một lỗi gốc cho cả giao diện lẫn log.
+func upgradeProject(st *storepkg.Store) error {
+	if err := runProjectUpgrades(st); err != nil {
+		slog.Error("Nâng cấp dữ liệu dự án thất bại", "module", "migration", "err", err)
+		return err
 	}
-	if progress == nil || progress.Phase == domain.PhaseComplete {
-		return "", "", nil
-	}
-
-	label := describeResume(store, progress)
-
-	var b strings.Builder
-	title := progress.NovelName
-	if title == "" {
-		title = "tiểu thuyết hiện tại"
-	}
-	b.WriteString(fmt.Sprintf("[Khôi phục] Sách này 「%s」", title))
-	if n := len(progress.CompletedChapters); n > 0 {
-		b.WriteString(fmt.Sprintf("đã hoàn thành %d chương", n))
-		if progress.TotalChapters > 0 {
-			b.WriteString(fmt.Sprintf(" (tổng %d chương)", progress.TotalChapters))
-		}
-		b.WriteString(fmt.Sprintf(", tổng %d chữ", progress.TotalWordCount))
-	}
-	b.WriteString(".\n")
-	b.WriteString("Host sẽ căn theo sự thật hiện tại ra lệnh bước tiếp theo `[Host ra lệnh]`. Nhận xong thực thi ngay, đừng gọi novel_context suy luận trước.\n")
-
-	if meta, _ := store.RunMeta.Load(); meta != nil && meta.PendingSteer != "" {
-		b.WriteString("\nNgười dùng đã để lại một ý kiến can thiệp trong lúc dừng:\n「")
-		b.WriteString(meta.PendingSteer)
-		b.WriteString("」\nHãy đánh giá xử lý theo quy tắc người dùng can thiệp của coordinator.md trước.")
-	}
-
-	return b.String(), label, nil
+	return nil
 }
 
-// describeResume sinh nhãn khôi phục đọc được cho người; không ảnh hưởng hành vi của Coordinator.
+func runProjectUpgrades(st *storepkg.Store) error {
+	version, err := st.LoadProjectFormatVersion()
+	if err != nil {
+		return fmt.Errorf("đọc phiên bản định dạng dự án: %w", err)
+	}
+	if version > storepkg.CurrentProjectFormatVersion {
+		return fmt.Errorf("phiên bản định dạng dự án v%d cao hơn v%d mà chương trình hiện hỗ trợ, hãy nâng cấp ainovel-cli", version, storepkg.CurrentProjectFormatVersion)
+	}
+	for version < storepkg.CurrentProjectFormatVersion {
+		next := version + 1
+		switch version {
+		case storepkg.LegacyProjectFormatVersion:
+			if err := migrateLegacyBook(st); err != nil {
+				return fmt.Errorf("nâng cấp dữ liệu dự án v%d→v%d: %w", version, next, err)
+			}
+		case storepkg.ChapterRecordProjectFormatVersion:
+			// v3 bổ sung bản ghi tiếp nhận mà v2 có thể bỏ sót; bản ghi đã có chỉ bù lại phần gieo phục bút mà bản cũ làm lại đã đánh mất.
+			if err := revision.MigrateLegacyBaseline(st); err != nil {
+				return fmt.Errorf("nâng cấp dữ liệu dự án v%d→v%d: %w", version, next, err)
+			}
+		default:
+			return fmt.Errorf("không hỗ trợ nâng cấp từ định dạng dự án v%d", version)
+		}
+		if err := st.SaveProjectFormatVersion(next); err != nil {
+			return fmt.Errorf("lưu phiên bản định dạng dự án v%d: %w", next, err)
+		}
+		slog.Info("Nâng cấp dữ liệu dự án hoàn tất", "module", "migration", "from", version, "to", next)
+		version = next
+	}
+	return nil
+}
+
+func migrateLegacyBook(st *storepkg.Store) error {
+	book, err := st.Book.Load()
+	if err != nil {
+		return err
+	}
+	if book == nil {
+		book, err = loadLegacyBook(st)
+		if err != nil || book == nil {
+			return err
+		}
+	}
+	if err := st.Book.Save(*book); err != nil {
+		return fmt.Errorf("lưu thông tin tác phẩm cũ: %w", err)
+	}
+	if _, err := st.Checkpoints.AppendArtifact(domain.GlobalScope(), "book", "meta/book.json"); err != nil {
+		return fmt.Errorf("ghi nhận thông tin tác phẩm cũ: %w", err)
+	}
+	return nil
+}
+
+func loadLegacyBook(st *storepkg.Store) (*domain.BookMetadata, error) {
+	data, err := os.ReadFile(filepath.Join(st.Dir(), "meta", "progress.json"))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("đọc tiến độ tác phẩm cũ: %w", err)
+	}
+	var legacy struct {
+		NovelName string `json:"novel_name"`
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return nil, fmt.Errorf("phân tích tiến độ tác phẩm cũ: %w", err)
+	}
+	legacy.NovelName = strings.TrimSpace(legacy.NovelName)
+	premise, err := st.Outline.LoadPremise()
+	if err != nil {
+		return nil, fmt.Errorf("đọc tiền đề truyện cũ: %w", err)
+	}
+	title := legacyPremiseTitle(premise)
+	if legacy.NovelName == "" {
+		// Bản cũ có thể để trống novel_name và lấy tên sách từ tiêu đề premise khi hiển thị; giữ cách suy đó khi nâng cấp.
+		synopsis := legacyPremiseSection(premise, "Xung đột cốt lõi")
+		if title == "" || synopsis == "" {
+			return nil, nil
+		}
+		return &domain.BookMetadata{Title: title, Synopsis: synopsis}, nil
+	}
+	// novel_name là tên người dùng thấy và có thể đã đổi trên Web (premise không đổi theo), nên nó thắng.
+	// Thiếu mục giới thiệu thì tạm dùng tên sách, giống renameBook, thay vì chặn việc mở sách.
+	synopsis := legacyPremiseSection(premise, "Xung đột cốt lõi")
+	if synopsis == "" {
+		synopsis = legacy.NovelName
+	}
+	return &domain.BookMetadata{Title: legacy.NovelName, Synopsis: synopsis}, nil
+}
+
+func legacyPremiseTitle(premise string) string {
+	for _, line := range strings.Split(premise, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "# ") {
+			return strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "# ")), "《》«»\"")
+		}
+	}
+	return ""
+}
+
+func legacyPremiseSection(premise, heading string) string {
+	var body []string
+	matched := false
+	for _, line := range strings.Split(premise, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			if matched {
+				break
+			}
+			matched = strings.TrimSpace(strings.TrimPrefix(trimmed, "## ")) == heading
+			continue
+		}
+		if matched {
+			body = append(body, line)
+		}
+	}
+	return strings.TrimSpace(strings.Join(body, "\n"))
+}
+
+// resumeLabel sinh nhãn UI cho Resume dựa trên sự thật.
+// label rỗng nghĩa là không có trạng thái khôi phục (nên đi tạo mới). Bản thân việc khôi phục không cần prompt nào —
+// Engine chỉ khôi phục sự thật: tính lại định tuyến từ store rồi chạy tiếp (docs/engine-rfc.md §6).
+func resumeLabel(store *storepkg.Store) (string, error) {
+	progress, err := store.Progress.Load()
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if progress == nil || progress.Phase == domain.PhaseComplete {
+		return "", nil
+	}
+	return describeResume(store, progress)
+}
+
+// describeResume sinh nhãn khôi phục đọc được cho người; không ảnh hưởng định tuyến của Engine.
 // Mọi định tuyến thực thi do Flow Router suy từ sự thật; chỗ này chỉ là "Khôi phục: xxx" hướng UI.
-func describeResume(store *storepkg.Store, progress *domain.Progress) string {
+func describeResume(store *storepkg.Store, progress *domain.Progress) (string, error) {
 	switch progress.Phase {
 	case domain.PhasePremise, domain.PhaseOutline:
-		return fmt.Sprintf("Khôi phục: giai đoạn hoạch định (%s)", progress.Phase)
+		return fmt.Sprintf("Khôi phục: giai đoạn hoạch định (%s)", progress.Phase), nil
 	case domain.PhaseWriting:
 		// Ưu tiên căn theo độ ưu tiên quyết định của Router, để label nhất quán với lệnh sắp phân phối.
-		if pending, _ := store.Signals.LoadPendingCommit(); pending != nil {
-			return fmt.Sprintf("Khôi phục: chương %d nộp dở", pending.Chapter)
+		pending, err := store.Signals.LoadPendingCommit()
+		if err != nil {
+			return "", fmt.Errorf("đọc commit chờ khôi phục: %w", err)
+		}
+		if pending != nil {
+			return fmt.Sprintf("Khôi phục: chương %d nộp dở", pending.Chapter), nil
 		}
 		if len(progress.PendingRewrites) > 0 {
 			verb := "Viết lại"
 			if progress.Flow == domain.FlowPolishing {
 				verb = "Trau chuốt"
 			}
-			return fmt.Sprintf("Khôi phục: %s %d chương chờ xử lý", verb, len(progress.PendingRewrites))
+			return fmt.Sprintf("Khôi phục: %s %d chương chờ xử lý", verb, len(progress.PendingRewrites)), nil
 		}
 		if progress.Flow == domain.FlowReviewing {
-			return "Khôi phục: thẩm định dở"
+			return "Khôi phục: thẩm định dở", nil
 		}
 		if progress.InProgressChapter > 0 {
-			return fmt.Sprintf("Khôi phục: chương %d đang tiến hành", progress.InProgressChapter)
+			return fmt.Sprintf("Khôi phục: chương %d đang tiến hành", progress.InProgressChapter), nil
 		}
-		if label := describeArcEndLabel(store, progress); label != "" {
-			return label
+		label, err := describeArcEndLabel(store, progress)
+		if err != nil {
+			return "", err
 		}
-		return fmt.Sprintf("Khôi phục: tiếp tục từ chương %d", progress.NextChapter())
+		if label != "" {
+			return label, nil
+		}
+		return fmt.Sprintf("Khôi phục: tiếp tục từ chương %d", progress.NextChapter()), nil
 	}
-	return "Khôi phục"
+	return "Khôi phục", nil
 }
 
 // describeArcEndLabel sinh nhãn hợp UI cho nhiều trạng thái trung gian cuối cung/cuối tập.
 // Giữ cùng thứ tự với nhánh cuối cung của flow.Route, bảo đảm label khớp lệnh đầu tiên của Router.
-func describeArcEndLabel(store *storepkg.Store, progress *domain.Progress) string {
+func describeArcEndLabel(store *storepkg.Store, progress *domain.Progress) (string, error) {
 	if !progress.Layered || len(progress.CompletedChapters) == 0 {
-		return ""
+		return "", nil
 	}
 	lastCh := progress.CompletedChapters[len(progress.CompletedChapters)-1]
 	boundary, err := store.Outline.CheckArcBoundary(lastCh)
-	if err != nil || boundary == nil || !boundary.IsArcEnd {
-		return ""
+	if err != nil {
+		return "", fmt.Errorf("kiểm tra ranh giới cung: %w", err)
+	}
+	if boundary == nil || !boundary.IsArcEnd {
+		return "", nil
 	}
 	vol, arc := boundary.Volume, boundary.Arc
-	switch {
-	case !store.World.HasArcReview(lastCh):
-		return fmt.Sprintf("Khôi phục: thẩm định cuối cung chờ xử lý (V%d A%d)", vol, arc)
-	case !store.Summaries.HasArcSummary(vol, arc):
-		return fmt.Sprintf("Khôi phục: tóm tắt cung chờ sinh (V%d A%d)", vol, arc)
-	case boundary.IsVolumeEnd && !store.Summaries.HasVolumeSummary(vol):
-		return fmt.Sprintf("Khôi phục: tóm tắt tập chờ sinh (V%d)", vol)
-	case boundary.NeedsExpansion && boundary.NextArc > 0:
-		return fmt.Sprintf("Khôi phục: chờ mở cung kế tiếp (V%d A%d)", boundary.NextVolume, boundary.NextArc)
-	case boundary.NeedsNewVolume:
-		return fmt.Sprintf("Khôi phục: chờ quyết định tập kế (cuối V%d)", vol)
+	hasArcReview, err := store.World.HasArcReview(lastCh)
+	if err != nil {
+		return "", fmt.Errorf("đọc thẩm định cung: %w", err)
 	}
-	return ""
+	hasArcSummary, err := store.Summaries.HasArcSummary(vol, arc)
+	if err != nil {
+		return "", fmt.Errorf("đọc tóm tắt cung: %w", err)
+	}
+	hasVolumeSummary := false
+	if boundary.IsVolumeEnd {
+		hasVolumeSummary, err = store.Summaries.HasVolumeSummary(vol)
+		if err != nil {
+			return "", fmt.Errorf("đọc tóm tắt tập: %w", err)
+		}
+	}
+	switch {
+	case !hasArcReview:
+		return fmt.Sprintf("Khôi phục: thẩm định cuối cung chờ xử lý (V%d A%d)", vol, arc), nil
+	case !hasArcSummary:
+		return fmt.Sprintf("Khôi phục: tóm tắt cung chờ sinh (V%d A%d)", vol, arc), nil
+	case boundary.IsVolumeEnd && !hasVolumeSummary:
+		return fmt.Sprintf("Khôi phục: tóm tắt tập chờ sinh (V%d)", vol), nil
+	case boundary.NeedsExpansion && boundary.NextArc > 0:
+		return fmt.Sprintf("Khôi phục: chờ mở cung kế tiếp (V%d A%d)", boundary.NextVolume, boundary.NextArc), nil
+	case boundary.NeedsNewVolume:
+		return fmt.Sprintf("Khôi phục: chờ quyết định tập kế (cuối V%d)", vol), nil
+	}
+	return "", nil
 }

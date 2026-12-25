@@ -57,8 +57,8 @@ type RuleFunc func(snap *Snapshot) []Finding
 type ActionKind string
 
 const (
-	ActionEmitNotice      ActionKind = "emit_notice"       // Phat thong bao he thong
-	ActionEnqueueFollowUp ActionKind = "enqueue_follow_up" // Nhet follow-up vao coordinator
+	ActionEmitNotice      ActionKind = "emit_notice"       // Phát thông báo hệ thống
+	ActionEnqueueFollowUp ActionKind = "enqueue_follow_up" // Sinh đề xuất xử lý tiếp theo
 )
 
 // Action la dong tac co the thuc thi duoc Planner tao ra dua tren Finding do tin cay cao.

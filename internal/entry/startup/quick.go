@@ -2,21 +2,24 @@ package startup
 
 import (
 	"fmt"
+	"os"
 	"strings"
-
-	"github.com/voocel/ainovel-cli/internal/host"
 )
 
-// PrepareQuick sắp xếp đầu vào trực tiếp thành kế hoạch khởi động nhanh có thể vào Engine.
-func PrepareQuick(req Request) (Plan, error) {
-	prompt := strings.TrimSpace(req.UserPrompt)
-	if prompt == "" {
-		return Plan{}, fmt.Errorf("prompt is required")
+// LoadPromptFile đọc tệp làm yêu cầu sáng tác ban đầu.
+func LoadPromptFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("đọc prompt thất bại: %w", err)
 	}
-	return Plan{
-		Mode:        ModeQuick,
-		DisplayName: "Bắt đầu nhanh",
-		StartPrompt: host.BuildStartPrompt(prompt),
-		RawPrompt:   prompt,
-	}, nil
+	return strings.TrimSpace(string(data)), nil
+}
+
+// PrepareQuick chuẩn hóa prompt khởi động nhanh.
+func PrepareQuick(rawPrompt string) (string, error) {
+	prompt := strings.TrimSpace(rawPrompt)
+	if prompt == "" {
+		return "", fmt.Errorf("prompt is required")
+	}
+	return prompt, nil
 }

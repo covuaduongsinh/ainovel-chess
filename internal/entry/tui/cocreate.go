@@ -69,16 +69,17 @@ func errorText(err error) string {
 }
 
 type cocreateState struct {
-	session    *startup.CoCreateSession
-	stage      bool // true=cộng tác theo giai đoạn (lập kế hoạch trong khi chạy); false=cộng tác khởi động lạnh (làm rõ yêu cầu trước khi khởi động)
-	awaiting   bool
-	reqID      int
-	cancel     context.CancelFunc // hủy yêu cầu LLM hiện tại
-	deltaCh    chan cocreateStreamItem
-	doneCh     chan cocreateDoneMsg
-	convVP     viewport.Model
-	promptVP   viewport.Model
-	convFollow bool // true: nội dung stream mới tự động cuộn xuống đáy; khi người dùng cuộn lên đặt false để dừng theo dõi
+	session             *startup.CoCreateSession
+	stage               bool // true=cộng tác theo giai đoạn (lập kế hoạch trong khi chạy); false=cộng tác khởi động lạnh (làm rõ yêu cầu trước khi khởi động)
+	awaiting            bool
+	reqID               int
+	cancel              context.CancelFunc // hủy yêu cầu LLM hiện tại
+	deltaCh             chan cocreateStreamItem
+	doneCh              chan cocreateDoneMsg
+	convVP              viewport.Model
+	promptVP            viewport.Model
+	convFollow          bool // true: nội dung stream mới tự động cuộn xuống đáy; khi người dùng cuộn lên đặt false để dừng theo dõi
+	selectedSuggestions []string
 	// focusPrompt xác định ↑↓/PgUp/PgDn/Home/End cuộn cột nào: false=cột hội thoại bên trái (mặc định),
 	// true=cột lệnh sáng tác bên phải. Trang chào đã tắt báo cáo chuột (giữ tính năng sao chép gốc), cột phải tràn thì dùng Tab chuyển tiêu điểm rồi cuộn bàn phím.
 	focusPrompt bool
@@ -118,11 +119,13 @@ func newStageCoCreateState() *cocreateState {
 }
 
 func (s *cocreateState) appendUser(text string) {
+	s.resetSuggestionInput()
 	s.session.AppendUser(text)
 }
 
 func (s *cocreateState) apply(reply host.CoCreateReply) {
 	s.awaiting = false
+	s.resetSuggestionInput()
 	s.session.ApplyReply(reply)
 }
 
@@ -154,8 +157,39 @@ func (s *cocreateState) suggestions() []string {
 	return s.session.Suggestions()
 }
 
-func (s *cocreateState) buildPlan() (startup.Plan, error) {
-	return s.session.BuildPlan()
+// appendSuggestion nối gợi ý ứng với phím số vào phần nhập do phím tắt tạo ra.
+// Một khi người dùng tự sửa ô nhập, tổ hợp current và các gợi ý đã chọn không còn khớp, phím số trở lại là nhập thường.
+func (s *cocreateState) appendSuggestion(index int, current string) (string, bool) {
+	suggestions := s.suggestions()
+	if index < 0 || index >= len(suggestions) {
+		return "", false
+	}
+	if len(s.selectedSuggestions) == 0 {
+		if strings.TrimSpace(current) != "" {
+			return "", false
+		}
+	} else if current != strings.Join(s.selectedSuggestions, "; ") {
+		s.resetSuggestionInput()
+		return "", false
+	}
+
+	suggestion := strings.TrimSpace(suggestions[index])
+	for _, selected := range s.selectedSuggestions {
+		if selected == suggestion {
+			return current, true
+		}
+	}
+
+	s.selectedSuggestions = append(s.selectedSuggestions, suggestion)
+	return strings.Join(s.selectedSuggestions, "; "), true
+}
+
+func (s *cocreateState) resetSuggestionInput() {
+	s.selectedSuggestions = nil
+}
+
+func (s *cocreateState) buildPrompt() (string, error) {
+	return s.session.BuildPrompt()
 }
 
 func renderStartupModeBar(width int, mode startupMode) string {
@@ -294,7 +328,7 @@ func renderCoCreateSuggestions(width int, state *cocreateState) string {
 	bodyStyle := lipgloss.NewStyle().Foreground(colorMuted)
 	hintStyle := lipgloss.NewStyle().Foreground(colorDim).Italic(true)
 
-	lines := []string{hintStyle.Render("Gợi ý AI (nhấn phím số để điền vào ô nhập liệu):")}
+	lines := []string{hintStyle.Render("Gợi ý AI (nhấn 1/2/3 để ghép, có thể sửa rồi gửi):")}
 	for i, s := range sugs {
 		lines = append(lines, digitStyle.Render(digits[i]+" ")+bodyStyle.Render(strings.TrimSpace(s)))
 	}
@@ -313,13 +347,13 @@ func coCreateModalSize(width, height int) (boxW, boxH int) {
 	if height <= 0 {
 		height = 24
 	}
-	boxW = minInt(maxInt(width*76/100, 88), width-4)
-	boxH = minInt(maxInt(height*72/100, 22), height-4)
+	boxW = min(max(width*76/100, 88), width-4)
+	boxH = min(max(height*72/100, 22), height-4)
 	if boxW < 64 {
-		boxW = maxInt(width-2, 42)
+		boxW = max(width-2, 42)
 	}
 	if boxH < 14 {
-		boxH = maxInt(height-2, 12)
+		boxH = max(height-2, 12)
 	}
 	return boxW, boxH
 }

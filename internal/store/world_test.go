@@ -100,6 +100,121 @@ func TestTimeline_AppendIsIdempotent(t *testing.T) {
 	if len(loaded) != 1 {
 		t.Fatalf("duplicate timeline event should be ignored, got %d: %+v", len(loaded), loaded)
 	}
+
+	// Sau khởi động lại vẫn dựng lại chỉ mục khử trùng từ JSONL, phát lại commit Saga không được sinh bản ghi trùng.
+	s2 := NewStore(s.Dir())
+	if err := s2.World.AppendTimelineEvents([]domain.TimelineEvent{event}); err != nil {
+		t.Fatalf("append duplicate after restart: %v", err)
+	}
+	loaded, err = s2.World.LoadTimeline()
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("restart idempotency: got (%+v, %v)", loaded, err)
+	}
+}
+
+func TestTimeline_DedupKeyDoesNotCollideOnContent(t *testing.T) {
+	s := newTestStore(t)
+	events := []domain.TimelineEvent{
+		{Chapter: 1, Time: "a|b", Event: "c"},
+		{Chapter: 1, Time: "a", Event: "b|c"},
+	}
+	if err := s.World.AppendTimelineEvents(events); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	loaded, err := s.World.LoadTimeline()
+	if err != nil || len(loaded) != 2 {
+		t.Fatalf("delimiter-bearing events must remain distinct: got (%+v, %v)", loaded, err)
+	}
+}
+
+func TestTimeline_MigratesLegacyAndAppendsProjection(t *testing.T) {
+	dir := t.TempDir()
+	legacyStore := NewStore(dir)
+	legacy := []domain.TimelineEvent{{Chapter: 1, Time: "sáng sớm", Event: "sự kiện cũ"}}
+	if err := legacyStore.World.io.WriteJSON("timeline.json", legacy); err != nil {
+		t.Fatalf("write legacy: %v", err)
+	}
+	if err := legacyStore.World.io.WriteMarkdown("timeline.md", "stale projection"); err != nil {
+		t.Fatalf("write stale projection: %v", err)
+	}
+
+	s := NewStore(dir)
+	if err := s.World.AppendTimelineEvents([]domain.TimelineEvent{
+		{Chapter: 2, Time: "buổi chiều", Event: "sự kiện mới"},
+	}); err != nil {
+		t.Fatalf("append with migration: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "timeline.json")); !os.IsNotExist(err) {
+		t.Fatalf("legacy timeline.json should be removed, err=%v", err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, "timeline.jsonl"))
+	if err != nil {
+		t.Fatalf("read timeline.jsonl: %v", err)
+	}
+
+	if err := s.World.AppendTimelineEvents([]domain.TimelineEvent{
+		{Chapter: 3, Time: "chiều tối", Event: "sự kiện nối thêm"},
+	}); err != nil {
+		t.Fatalf("append jsonl: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "timeline.jsonl"))
+	if err != nil {
+		t.Fatalf("read appended timeline.jsonl: %v", err)
+	}
+	if !strings.HasPrefix(string(after), string(before)) || len(after) <= len(before) {
+		t.Fatal("timeline.jsonl should preserve old bytes and append new records")
+	}
+
+	loaded, err := s.World.LoadTimeline()
+	if err != nil || len(loaded) != 3 {
+		t.Fatalf("load migrated timeline: got (%+v, %v)", loaded, err)
+	}
+	markdown, err := os.ReadFile(filepath.Join(dir, "timeline.md"))
+	if err != nil {
+		t.Fatalf("read timeline.md: %v", err)
+	}
+	if string(markdown) != renderTimeline(loaded) {
+		t.Fatalf("timeline projection not synchronized:\n%s", markdown)
+	}
+}
+
+func TestTimeline_RepairsUncommittedJSONLTail(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.World.AppendTimelineEvents([]domain.TimelineEvent{{Chapter: 1, Event: "bản ghi trọn vẹn"}}); err != nil {
+		t.Fatalf("append first: %v", err)
+	}
+	path := filepath.Join(s.Dir(), "timeline.jsonl")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open jsonl: %v", err)
+	}
+	if _, err := f.WriteString(`{"chapter":2,"event":"chưa commit`); err != nil {
+		_ = f.Close()
+		t.Fatalf("write partial tail: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close jsonl: %v", err)
+	}
+
+	s2 := NewStore(s.Dir())
+	if err := s2.World.AppendTimelineEvents([]domain.TimelineEvent{{Chapter: 2, Event: "bản ghi phát lại"}}); err != nil {
+		t.Fatalf("append after partial tail: %v", err)
+	}
+	loaded, err := s2.World.LoadTimeline()
+	if err != nil || len(loaded) != 2 || loaded[1].Event != "bản ghi phát lại" {
+		t.Fatalf("tail recovery: got (%+v, %v)", loaded, err)
+	}
+}
+
+func TestTimeline_RejectsCorruptCommittedJSONLRecord(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "timeline.jsonl"), []byte("{broken}\n"), 0o644); err != nil {
+		t.Fatalf("write corrupt jsonl: %v", err)
+	}
+	s := NewStore(dir)
+	if _, err := s.World.LoadTimeline(); err == nil {
+		t.Fatal("committed corrupt record must fail loudly")
+	}
 }
 
 func TestTimeline_LoadRecent(t *testing.T) {
@@ -153,6 +268,23 @@ func TestForeshadow_UpdateLifecycle(t *testing.T) {
 	active, _ := s.World.LoadActiveForeshadow()
 	if len(active) != 1 || active[0].ID != "f1" {
 		t.Errorf("active: want [f1], got %v", active)
+	}
+}
+
+func TestForeshadow_RejectsUnknownAndInvalidOperations(t *testing.T) {
+	s := newTestStore(t)
+	for _, update := range []domain.ForeshadowUpdate{
+		{ID: "missing", Action: "advance"},
+		{ID: "missing", Action: "resolve"},
+		{ID: "f1", Action: "unknown"},
+		{ID: "f1", Action: "plant"},
+	} {
+		if err := s.World.UpdateForeshadow(1, []domain.ForeshadowUpdate{update}); err == nil {
+			t.Fatalf("expected rejection for %+v", update)
+		}
+	}
+	if ledger, err := s.World.LoadForeshadowLedger(); err != nil || len(ledger) != 0 {
+		t.Fatalf("invalid operations must not mutate ledger: %+v err=%v", ledger, err)
 	}
 }
 
@@ -258,6 +390,71 @@ func TestStateChanges_AppendIsIdempotent(t *testing.T) {
 	loaded, _ := s.World.LoadStateChanges()
 	if len(loaded) != 1 {
 		t.Fatalf("duplicate state change should be ignored, got %d: %+v", len(loaded), loaded)
+	}
+}
+
+func TestStateChanges_DedupKeyDoesNotCollideOnContent(t *testing.T) {
+	s := newTestStore(t)
+	changes := []domain.StateChange{
+		{Chapter: 1, Entity: "a|b", Field: "c", OldValue: "d", NewValue: "e"},
+		{Chapter: 1, Entity: "a", Field: "b|c", OldValue: "d", NewValue: "e"},
+	}
+	if err := s.World.AppendStateChanges(changes); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	loaded, err := s.World.LoadStateChanges()
+	if err != nil || len(loaded) != 2 {
+		t.Fatalf("delimiter-bearing changes must remain distinct: got (%+v, %v)", loaded, err)
+	}
+}
+
+func TestStateChanges_MigratesLegacyAndRemainsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	legacyStore := NewStore(dir)
+	legacy := []domain.StateChange{{
+		Chapter: 1, Entity: "Trương Tam", Field: "realm", NewValue: "Luyện Khí kỳ",
+	}}
+	if err := legacyStore.World.io.WriteJSON("meta/state_changes.json", legacy); err != nil {
+		t.Fatalf("write legacy: %v", err)
+	}
+
+	change := domain.StateChange{
+		Chapter: 2, Entity: "Trương Tam", Field: "realm", OldValue: "Luyện Khí kỳ", NewValue: "Trúc Cơ kỳ",
+	}
+	s := NewStore(dir)
+	if err := s.World.AppendStateChanges([]domain.StateChange{change}); err != nil {
+		t.Fatalf("append with migration: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "meta", "state_changes.json")); !os.IsNotExist(err) {
+		t.Fatalf("legacy state_changes.json should be removed, err=%v", err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, "meta", "state_changes.jsonl"))
+	if err != nil {
+		t.Fatalf("read state_changes.jsonl: %v", err)
+	}
+
+	next := domain.StateChange{
+		Chapter: 3, Entity: "Trương Tam", Field: "realm", OldValue: "Trúc Cơ kỳ", NewValue: "Kim Đan kỳ",
+	}
+	if err := s.World.AppendStateChanges([]domain.StateChange{next}); err != nil {
+		t.Fatalf("append jsonl: %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, "meta", "state_changes.jsonl"))
+	if err != nil {
+		t.Fatalf("read appended state_changes.jsonl: %v", err)
+	}
+	if !strings.HasPrefix(string(after), string(before)) || len(after) <= len(before) {
+		t.Fatal("state_changes.jsonl should preserve old bytes and append new records")
+	}
+
+	// Store mới khôi phục chỉ mục từ nhật ký rồi phát lại cùng change, số mục vẫn giữ nguyên.
+	s2 := NewStore(dir)
+	if err := s2.World.AppendStateChanges([]domain.StateChange{next}); err != nil {
+		t.Fatalf("restart duplicate: %v", err)
+	}
+	loaded, err := s2.World.LoadStateChanges()
+	if err != nil || len(loaded) != 3 {
+		t.Fatalf("load migrated state changes: got (%+v, %v)", loaded, err)
 	}
 }
 

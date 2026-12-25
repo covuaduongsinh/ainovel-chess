@@ -1,4 +1,4 @@
-﻿package bootstrap
+package bootstrap
 
 import (
 	"encoding/json"
@@ -21,6 +21,8 @@ func writeGlobal(t *testing.T, content string) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	// os.UserHomeDir trên Windows đọc USERPROFILE; không đặt nó sẽ đọc nhầm ~/.ainovel thật của máy.
+	t.Setenv("USERPROFILE", home)
 	dir := filepath.Join(home, ".ainovel")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -53,28 +55,47 @@ func TestLoadConfig_CorruptProjectFailsLoud(t *testing.T) {
 	// Ví dụ chép tay bị thêm dấu phẩy cuối — JSON lỗi phổ biến nhất.
 	writeProjectConfig(t, `{ "model": "x", }`)
 
-	if _, err := LoadConfig(""); err == nil {
+	if _, err := LoadConfig(); err == nil {
 		t.Fatal("./.ainovel/config.json lỗi phải báo lỗi nhưng đã bị im lặng bỏ qua")
 	}
 }
 
-// Toàn cục là nền tảng ưu tiên thấp nhất: file lỗi không được chặn ghi đè --config ưu tiên cao hơn (bảo vệ hồi quy —
-// phiên trước nhầm làm toàn cục cũng fail-loud, khiến người dùng "toàn cục lỗi + --config hợp lệ" bị chặn bởi file không liên quan).
-func TestLoadConfig_CorruptGlobalDoesNotBlockOverride(t *testing.T) {
+// Toàn cục là nền tảng ưu tiên thấp nhất: file lỗi không được chặn ghi đè cấp dự án ưu tiên cao hơn (bảo vệ hồi quy —
+// phiên trước nhầm làm toàn cục cũng fail-loud, khiến người dùng "toàn cục lỗi + cấu hình dự án hợp lệ" bị chặn bởi file không liên quan).
+func TestLoadConfig_CorruptGlobalDoesNotBlockProjectOverride(t *testing.T) {
 	writeGlobal(t, `{ not json`)
 	proj := t.TempDir()
 	t.Chdir(proj)
-	good := filepath.Join(proj, "good.json")
-	if err := os.WriteFile(good, []byte(validGlobal), 0o644); err != nil {
-		t.Fatalf("write override: %v", err)
-	}
+	writeProjectConfig(t, validGlobal)
 
-	cfg, err := LoadConfig(good)
+	cfg, err := LoadConfig()
 	if err != nil {
-		t.Fatalf("toàn cục lỗi không nên chặn --config hợp lệ, nhận được: %v", err)
+		t.Fatalf("toàn cục lỗi không nên chặn cấu hình dự án hợp lệ, nhận được: %v", err)
 	}
 	if cfg.Provider != "openrouter" {
-		t.Errorf("nên dùng giá trị --config, nhận được provider=%q", cfg.Provider)
+		t.Errorf("nên dùng giá trị cấu hình dự án, nhận được provider=%q", cfg.Provider)
+	}
+}
+
+// Sửa tại chỗ gần nhất: thư mục dự án có ./.ainovel/config.json thì EffectiveConfigPath trỏ vào nó (đường dẫn tuyệt đối),
+// không thì rơi về toàn cục — /config và /model đều dựa vào đó để quyết định vị trí ghi đĩa.
+func TestEffectiveConfigPathPrefersProject(t *testing.T) {
+	writeGlobal(t, validGlobal)
+
+	t.Chdir(t.TempDir()) // không có cấu hình dự án
+	if got := EffectiveConfigPath(); got != DefaultConfigPath() {
+		t.Fatalf("không có cấu hình dự án phải rơi về toàn cục, got %q want %q", got, DefaultConfigPath())
+	}
+
+	proj := t.TempDir()
+	t.Chdir(proj)
+	writeProjectConfig(t, validGlobal)
+	wantAbs, err := filepath.Abs(filepath.Join(".ainovel", "config.json"))
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	if got := EffectiveConfigPath(); got != wantAbs {
+		t.Fatalf("có cấu hình dự án phải ghi vào dự án, got %q want %q", got, wantAbs)
 	}
 }
 
@@ -82,9 +103,10 @@ func TestLoadConfig_CorruptGlobalDoesNotBlockOverride(t *testing.T) {
 func TestLoadConfig_MissingFilesNoError(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home) // ~/.ainovel/config.json không tồn tại
-	t.Chdir(t.TempDir())   // cũng không có ./.ainovel/config.json
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir()) // cũng không có ./.ainovel/config.json
 
-	if _, err := LoadConfig(""); err != nil {
+	if _, err := LoadConfig(); err != nil {
 		t.Fatalf("thiếu file cấu hình không nên báo lỗi, nhận được: %v", err)
 	}
 }
@@ -97,6 +119,7 @@ func TestLoadConfig_ValidMergeWorks(t *testing.T) {
 	writeProjectConfig(t, `{
   "model": "google/gemini-2.5-pro",
   "reasoning_effort": "high",
+  "disable_update_check": true,
   "roles": {
     "writer": {
       "provider": "openrouter",
@@ -106,7 +129,7 @@ func TestLoadConfig_ValidMergeWorks(t *testing.T) {
   }
 }`)
 
-	cfg, err := LoadConfig("")
+	cfg, err := LoadConfig()
 	if err != nil {
 		t.Fatalf("cấu hình hợp lệ không nên báo lỗi: %v", err)
 	}
@@ -121,6 +144,9 @@ func TestLoadConfig_ValidMergeWorks(t *testing.T) {
 	}
 	if got := cfg.Roles["writer"].ReasoningEffort; got != "low" {
 		t.Errorf("roles.writer.reasoning_effort nên bị ghi đè bởi cấp dự án, nhận được %q", got)
+	}
+	if !cfg.DisableUpdateCheck {
+		t.Error("disable_update_check=true cấp dự án phải có hiệu lực")
 	}
 }
 
@@ -188,8 +214,20 @@ func TestMergeConfig_ProviderExtraFields(t *testing.T) {
 	}
 }
 
+func TestMergeConfig_DisableUpdateCheck(t *testing.T) {
+	cfg := mergeConfig(Config{}, Config{DisableUpdateCheck: true})
+	if !cfg.DisableUpdateCheck {
+		t.Fatal("disable_update_check=true cấp dự án phải tắt kiểm tra cập nhật")
+	}
+
+	// Tắt là lựa chọn quyền riêng tư, lớp cao hơn bỏ trống hay ghi false đều không được ngầm bật lại.
+	cfg = mergeConfig(Config{DisableUpdateCheck: true}, Config{})
+	if !cfg.DisableUpdateCheck {
+		t.Fatal("lớp dự án không khai báo phải giữ lựa chọn tắt của toàn cục")
+	}
+}
+
 // Nguyên nhân gốc 2 (tái hiện cốt lõi issue #37): cấp dự án ghi đè provider nhưng không khai báo thông tin xác thực providers tương ứng,
-// ValidateBase phải báo lỗi config (chứ không phải để qua rồi crash sâu hơn).
 func TestValidateBase_ProviderOverrideWithoutCredentials(t *testing.T) {
 	cfg := Config{
 		Provider:  "mimo",
@@ -275,6 +313,7 @@ func TestExampleConfigIsValidAndSelfConsistent(t *testing.T) {
 func TestWriteStartupError(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 
 	path := WriteStartupError("boom: provider not configured")
 	if path == "" {
