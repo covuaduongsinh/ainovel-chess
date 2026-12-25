@@ -11,6 +11,10 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/voocel/ainovel-cli/internal/utils"
 )
@@ -63,7 +67,7 @@ type SentenceStat struct {
 // EndingStat phân bố hình thái dòng cuối chương. Kết ngắn tự nó hợp lệ, nhưng đồng nhất toàn tác phẩm mới là vấn đề.
 type EndingStat struct {
 	ShortRatio  float64 `json:"short_ratio"`
-	MedianRunes int     `json:"median_runes"`
+	MedianWords int     `json:"median_words"`
 }
 
 // TitleStat số đếm dùng lẫn tiền tố "Chương N" trong tiêu đề chương (dùng lẫn = dấu vết cơ chế lộ ra trong sản phẩm).
@@ -72,30 +76,34 @@ type TitleStat struct {
 	WithoutPrefix int `json:"without_prefix"`
 }
 
-// patternDefs các mẫu câu phong cách AI phổ biến. Đếm là gần đúng (regex không phân tích cú pháp),
-// mục đích là so sánh baseline dọc theo chính tác phẩm, độ chính xác tuyệt đối không quan trọng.
+// patternDefs các mẫu câu phong cách AI phổ biến trong văn tiếng Việt, so trên văn bản đã qua normalizeText
+// (chữ thường, dấu câu tách riêng). Đếm là gần đúng (regex không phân tích cú pháp), mục đích là so sánh
+// baseline dọc theo chính tác phẩm, độ chính xác tuyệt đối không quan trọng.
 var patternDefs = []struct {
 	name string
 	re   *regexp.Regexp
 }{
-	{"Câu chỉnh sửa 'không phải… mà là…'", regexp.MustCompile(`不是[^。！？\n]{1,24}?[，、]?(?:而)?是`)},
-	{"Lượng từ thời gian 'X hơi thở/X thoáng'", regexp.MustCompile(`[一两二三四五六七八九十几数半][息瞬]`)},
-	{"So sánh 'như một/như thể/tựa như/tựa'", regexp.MustCompile(`像一|仿佛|如同|宛如`)},
-	{"Nhịp im lặng 'im lặng/không nói/không quay đầu'", regexp.MustCompile(`沉默了|没有说话|没有回头`)},
-	{"Mẫu thần thái 'ánh mắt loé/khoé môi nhếch/cắn môi'", regexp.MustCompile(`眼[中底]闪过|目光一凝|瞳孔一缩|眼眶微红|嘴角[微轻一]?[勾扬翘]|咬了咬唇|不可置信`)},
-	{"Phản ứng cơ thể 'tim thắt lại/người run/hít ngụm khí lạnh'", regexp.MustCompile(`心头一[紧沉颤]|身子一[颤震僵]|倒吸(?:了)?一口凉气`)},
-	{"Dấu hiệu suy nghĩ 'thầm nghĩ/nhận ra/cảm thấy'", regexp.MustCompile(`心想|意识到|感到|觉得`)},
-	{"Sáo ngữ trừu tượng 'một cảm giác khó tả/ý nghĩa nằm ở'", regexp.MustCompile(`一种说不出的|说不清[的道]|的意义在于|真正的[^。！？\n]{1,10}是`)},
+	{"Câu chỉnh sửa 'không phải… mà là…'", regexp.MustCompile(`(?:không|chẳng|chả) phải [^.]{1,90}? mà(?: là)?`)},
+	{"Lượng từ thời gian 'X hơi thở/X thoáng'", regexp.MustCompile(`(?:một|vài|mấy|nửa) (?:nhịp thở|hơi thở|thoáng|khoảnh khắc|tích tắc|nháy mắt)|trong chốc lát|thoáng chốc`)},
+	{"So sánh 'như một/như thể/tựa như/tựa'", regexp.MustCompile(`như (?:một|thể|là một)|tựa (?:như|hồ|một)|giống như|hệt như|chẳng khác (?:nào|gì)`)},
+	{"Nhịp im lặng 'im lặng/không nói/không quay đầu'", regexp.MustCompile(`im lặng|lặng thinh|không (?:nói|đáp) (?:gì|một lời|lời nào)|không (?:ngoảnh|quay) (?:đầu|lại)`)},
+	{"Mẫu thần thái 'ánh mắt loé/khoé môi nhếch/cắn môi'", regexp.MustCompile(`(?:ánh mắt|đáy mắt) [^.,]{0,30}?(?:lóe|loé)|(?:khóe|khoé) (?:môi|miệng) [^.,]{0,30}?(?:nhếch|cong)|nhếch (?:môi|mép)|cắn (?:nhẹ |chặt )?môi|đồng tử [^.,]{0,20}?co|mắt [^.,]{0,20}?đỏ hoe|không thể tin (?:nổi|được)|nheo mắt`)},
+	{"Phản ứng cơ thể 'tim thắt lại/người run/hít ngụm khí lạnh'", regexp.MustCompile(`(?:tim|lòng) [^.,]{0,20}?(?:thắt|hẫng|đập thình thịch)|(?:người|toàn thân|sống lưng) [^.,]{0,20}?(?:run|cứng đờ|lạnh toát)|hít (?:một )?(?:ngụm|hơi) (?:khí lạnh|thật sâu)|lạnh sống lưng|nín thở`)},
+	{"Dấu hiệu suy nghĩ 'thầm nghĩ/nhận ra/cảm thấy'", regexp.MustCompile(`thầm nghĩ|nhận ra|cảm thấy|tự nhủ|chợt hiểu`)},
+	{"Sáo ngữ trừu tượng 'một cảm giác khó tả/ý nghĩa nằm ở'", regexp.MustCompile(`(?:cảm giác|nỗi|điều gì đó) [^.,]{0,30}?(?:khó tả|không tên|khó gọi tên|không gọi được tên)|khó (?:có thể )?diễn tả|ý nghĩa [^.]{0,40}?nằm ở|(?:điều|thứ) [^.,]{0,30}?(?:thật sự|thực sự) [^.,]{0,30}?là`)},
 }
 
 var (
-	sentenceSplit = regexp.MustCompile(`[。！？\n]+`)
-	openingTimeRe = regexp.MustCompile(`夜|清晨|黎明|天亮|醒来|晨光|一整夜`)
+	sentenceSplit = regexp.MustCompile(`[.!?…\n。！？]+`)
+	openingTimeRe = regexp.MustCompile(`đêm|sáng sớm|sáng hôm|rạng sáng|bình minh|hoàng hôn|chiều tà|buổi (?:sáng|tối)|trời (?:vừa |còn chưa )?(?:sáng|tối)|tỉnh (?:dậy|giấc)|thức (?:dậy|giấc)|nắng sớm`)
 	titlePrefixRe = regexp.MustCompile(`^#{0,6}\s*(?:(?i:chương)\s*\d+|第\s*[零〇一二三四五六七八九十百千万两\d]+\s*章)`)
 )
 
-// shortEndingRunes dòng cuối không vượt quá số ký tự này được tính là "kết ngắn".
-const shortEndingRunes = 30
+// Ngưỡng đo theo từ (âm tiết cách nhau bằng dấu cách).
+const (
+	shortEndingWords      = 15 // dòng cuối không vượt quá số từ này được tính là "kết ngắn"
+	repeatedSentenceWords = 8  // câu ngắn hơn lặp lại là chuyện bình thường, không thống kê
+)
 
 // Compute tính thống kê phong cách toàn tác phẩm; trả về nil khi số chương không đủ.
 func Compute(in Input) *Stats {
@@ -103,11 +111,11 @@ func Compute(in Input) *Stats {
 	if n < minChapters {
 		return nil
 	}
-	all := strings.Join(in.Chapters, "\n")
+	normalized := normalizeText(strings.Join(in.Chapters, "\n"))
 
 	s := &Stats{Chapters: n}
 	for _, def := range patternDefs {
-		total := len(def.re.FindAllStringIndex(all, -1))
+		total := countMatches(def.re, normalized)
 		if total == 0 {
 			continue
 		}
@@ -132,35 +140,40 @@ func recentWindow(chapters []string) []string {
 	return chapters[len(chapters)-phraseWindow:]
 }
 
-// minePhrases khai thác cụm từ tần số cao 3-6 ký tự trong cửa sổ.
-// Lọc: chứa dấu câu/khoảng trắng, hư từ ở đầu/cuối, trúng danh từ riêng; loại trùng: bỏ những cụm là chuỗi con của cụm đã chọn.
+// minePhrases khai thác cụm 3–6 từ tần số cao trong cửa sổ, không vượt qua dấu câu (cụm 2 từ tiếng Việt
+// phần lớn là từ ghép thông thường nên bỏ). Lọc: hư từ/đại từ ở đầu hoặc cuối, trúng danh từ riêng;
+// loại trùng: bỏ những cụm là đoạn con của cụm đã chọn.
 func minePhrases(chapters []string, stopwords []string) []PhraseStat {
-	text := strings.Join(chapters, "\n")
-	runes := []rune(text)
+	tokens := strings.Fields(normalizeText(strings.Join(chapters, "\n")))
 	threshold := max(8, len(chapters)/2)
+	names := nameWords(stopwords)
 
 	counts := make(map[string]int)
-	for size := 3; size <= 6; size++ {
-		for i := 0; i+size <= len(runes); i++ {
-			gram := runes[i : i+size]
-			if !validGram(gram) {
-				continue
+	start := 0
+	for i := 0; i <= len(tokens); i++ {
+		if i < len(tokens) && tokens[i] != "." && tokens[i] != "," {
+			continue
+		}
+		segment := tokens[start:i]
+		start = i + 1
+		for size := 3; size <= 6; size++ {
+			for j := 0; j+size <= len(segment); j++ {
+				if gram := segment[j : j+size]; validGram(gram, names) {
+					counts[strings.Join(gram, " ")]++
+				}
 			}
-			counts[string(gram)]++
 		}
 	}
 
-	stopGrams := stopwordBigrams(stopwords)
 	type cand struct {
 		text  string
 		count int
 	}
 	var cands []cand
 	for g, c := range counts {
-		if c < threshold || hitStopword(g, stopGrams) {
-			continue
+		if c >= threshold {
+			cands = append(cands, cand{g, c})
 		}
-		cands = append(cands, cand{g, c})
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].count != cands[j].count {
@@ -180,7 +193,8 @@ func minePhrases(chapters []string, stopwords []string) []PhraseStat {
 		}
 		dup := false
 		for _, picked := range out {
-			if strings.Contains(picked.Text, c.text) || strings.Contains(c.text, picked.Text) {
+			a, b := " "+picked.Text+" ", " "+c.text+" "
+			if strings.Contains(a, b) || strings.Contains(b, a) {
 				dup = true
 				break
 			}
@@ -192,48 +206,51 @@ func minePhrases(chapters []string, stopwords []string) []PhraseStat {
 	return out
 }
 
-// gramEdgeStop các n-gram có hư từ/đại từ này ở đầu hoặc cuối không phải cụm từ phong cách, bỏ qua.
-const gramEdgeStop = "的了着是在和与就也都还又把被他她它我你这那"
+// gramEdgeStop cụm bắt đầu hoặc kết thúc bằng hư từ/đại từ này không phải cụm từ phong cách, bỏ qua.
+var gramEdgeStop = wordSet("và của là thì mà đã đang sẽ bị được cho với ở cũng vẫn rằng những các " +
+	"cậu hắn anh cô ông bà nó họ tôi ta em chị này đó ấy kia")
 
-func validGram(gram []rune) bool {
-	for _, r := range gram {
-		if r < 0x4E00 || r > 0x9FFF { // chỉ đoạn thuần Hán tự
+func wordSet(words string) map[string]bool {
+	set := make(map[string]bool)
+	for _, w := range strings.Fields(normalizeText(words)) {
+		set[w] = true
+	}
+	return set
+}
+
+func validGram(gram []string, names map[string]bool) bool {
+	if gramEdgeStop[gram[0]] || gramEdgeStop[gram[len(gram)-1]] {
+		return false
+	}
+	for _, w := range gram {
+		if names[w] {
 			return false
 		}
-	}
-	if strings.ContainsRune(gramEdgeStop, gram[0]) || strings.ContainsRune(gramEdgeStop, gram[len(gram)-1]) {
-		return false
 	}
 	return true
 }
 
-// stopwordBigrams tách danh từ riêng thành các đoạn 2 ký tự: tên nhân vật thường xuất hiện dạng rút gọn trong văn
-// ("九渊" trong "九渊负手"), khớp theo tên đầy đủ sẽ bị sót. Thà lọc nghiêm hơn —— thiếu một sự kiện cụm từ
-// không sao, tên nhân vật lọt vào danh sách cửa miệng mới là nhiễu.
-func stopwordBigrams(stopwords []string) []string {
-	var grams []string
-	for _, w := range stopwords {
-		runes := []rune(strings.TrimSpace(w))
-		if len(runes) < 2 {
-			continue
-		}
-		for i := 0; i+2 <= len(runes); i++ {
-			grams = append(grams, string(runes[i:i+2]))
-		}
-	}
-	return grams
-}
-
-func hitStopword(gram string, stopGrams []string) bool {
-	for _, g := range stopGrams {
-		if strings.Contains(gram, g) {
-			return true
+// nameWords tách danh từ riêng thành từng từ: tên nhân vật thường xuất hiện dạng rút gọn trong văn
+// ("Uyên" thay cho "Lục Cửu Uyên"). Chỉ lấy từ viết hoa để biệt danh kiểu "cô bé" không lọc mất từ thường;
+// thà lọc nghiêm hơn —— thiếu một cụm từ không sao, tên nhân vật lọt vào danh sách cửa miệng mới là nhiễu.
+func nameWords(stopwords []string) map[string]bool {
+	set := make(map[string]bool)
+	for _, name := range stopwords {
+		for _, w := range strings.Fields(name) {
+			if r, _ := utf8.DecodeRuneInString(w); !unicode.IsUpper(r) {
+				continue
+			}
+			for _, t := range strings.Fields(normalizeText(w)) {
+				if !gramEdgeStop[t] {
+					set[t] = true
+				}
+			}
 		}
 	}
-	return false
+	return set
 }
 
-// repeatedSentences tìm các câu ≥12 ký tự lặp lại từng chữ xuyên ≥3 chương, lấy top 5 theo số lần.
+// repeatedSentences tìm các câu ≥8 từ lặp lại từng chữ xuyên ≥3 chương, lấy top 5 theo số lần.
 func repeatedSentences(chapters []string) []SentenceStat {
 	type rec struct {
 		count    int
@@ -257,7 +274,7 @@ func repeatedSentences(chapters []string) []SentenceStat {
 		if len(r.chapters) < 3 {
 			continue
 		}
-		out = append(out, SentenceStat{Text: utils.TruncateRunes(sent, 40), Chapters: len(r.chapters), Count: r.count})
+		out = append(out, SentenceStat{Text: utils.TruncateRunes(sent, 80), Chapters: len(r.chapters), Count: r.count})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Count != out[j].Count {
@@ -273,7 +290,7 @@ func repeatedSentences(chapters []string) []SentenceStat {
 
 // trimWrappedQuotes bóc dấu ngoặc bao quanh: cùng một câu thoại có/không có dấu ngoặc mở không nên tính là hai câu.
 func trimWrappedQuotes(sentence string) string {
-	return strings.Trim(strings.TrimSpace(sentence), `"“”‘’「」『』`)
+	return strings.Trim(strings.TrimSpace(norm.NFC.String(sentence)), " \t\r\"'“”‘’«»「」『』—–-")
 }
 
 func endingShape(chapters []string) EndingStat {
@@ -284,9 +301,9 @@ func endingShape(chapters []string) EndingStat {
 		if line == "" {
 			continue
 		}
-		n := len([]rune(line))
+		n := len(strings.Fields(line))
 		lengths = append(lengths, n)
-		if n <= shortEndingRunes {
+		if n <= shortEndingWords {
 			short++
 		}
 	}
@@ -296,14 +313,14 @@ func endingShape(chapters []string) EndingStat {
 	sort.Ints(lengths)
 	return EndingStat{
 		ShortRatio:  round2(float64(short) / float64(len(lengths))),
-		MedianRunes: lengths[len(lengths)/2],
+		MedianWords: lengths[len(lengths)/2],
 	}
 }
 
 func openingTimeRate(chapters []string) float64 {
 	hit := 0
 	for _, text := range chapters {
-		if openingTimeRe.MatchString(firstParagraph(text)) {
+		if opensWithTime(text) {
 			hit++
 		}
 	}
@@ -343,11 +360,15 @@ func lastNonEmptyLine(text string) string {
 	return ""
 }
 
-// firstParagraph lấy dòng đầu tiên không rỗng và không phải tiêu đề Markdown (dòng đầu file chương thường là tiêu đề #).
+func opensWithTime(text string) bool {
+	return countMatches(openingTimeRe, normalizeText(firstParagraph(text))) > 0
+}
+
+// firstParagraph lấy dòng đầu tiên không rỗng và không phải tiêu đề (dạng Markdown # hoặc "Chương N").
 func firstParagraph(text string) string {
 	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" || strings.HasPrefix(line, "#") || titlePrefixRe.MatchString(line) {
 			continue
 		}
 		return line

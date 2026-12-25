@@ -16,13 +16,14 @@ func TestStyleStatsIndexAppendRewriteAndRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	motto := "Đời này ta không thể đi xa, hãy thay ta ngắm núi biển."
 	chapters := map[int]string{
-		1: "# 风起\n夜里，他不是迟疑，而是恐惧。\n此生未能远行，望你替我看看远方的山海。\n他走了。",
-		2: "# 云涌\n清晨，她沉默了几息。\n此生未能远行，望你替我看看远方的山海。\n天亮了。",
-		3: "# 雷动\n陆九渊眼中闪过寒意。\n此生未能远行，望你替我看看远方的山海。\n无人回答。",
-		4: "# 暗潮\n众人觉得风雨将至。\n长街尽头传来钟声。\n门开了。",
-		5: "# 归途\n仿佛一场旧梦压在山巅。\n一种说不出的寒意蔓延。\n灯灭了。",
-		6: "# 山门\n他心头一紧，却没有回头。\n故事仍要继续向前延伸。",
+		1: "# Gió nổi\nBan đêm, đó không phải là chần chừ, mà là sợ hãi.\n" + motto + "\nCậu đi rồi.",
+		2: "# Mây cuộn\nSáng sớm, cô im lặng.\n" + motto + "\nTrời sáng.",
+		3: "# Sấm động\nÁnh mắt Lục Cửu Uyên lóe lên.\n" + motto + "\nKhông ai trả lời.",
+		4: "# Sóng ngầm\nMọi người cảm thấy mưa gió sắp tới.\nCuối phố vọng lại tiếng chuông.\nCửa mở.",
+		5: "# Đường về\nGiấc mơ cũ đè lên đỉnh núi tựa như khói.\nMột cảm giác khó tả lan ra.\nĐèn tắt.",
+		6: "# Cổng núi\nTim hắn chợt thắt lại, nhưng không ngoảnh đầu.\nChuyện còn phải kéo dài.",
 	}
 	for chapter, text := range chapters {
 		if err := st.Drafts.SaveFinalChapter(chapter, text); err != nil {
@@ -30,13 +31,13 @@ func TestStyleStatsIndexAppendRewriteAndRemove(t *testing.T) {
 		}
 	}
 
-	titles := []string{"第一章 风起", "云涌", "第3章 雷动", "暗潮", "归途", "山门"}
-	stopwords := []string{"陆九渊"}
+	titles := []string{"Chương 1 Gió nổi", "Mây cuộn", "Chương 3 Sấm động", "Sóng ngầm", "Đường về", "Cổng núi"}
+	stopwords := []string{"Lục Cửu Uyên"}
 	index := NewStyleStatsIndex(st)
 	completed := []int{1, 2, 3, 4, 5, 6}
 	assertStyleStatsIndexMatchesCompute(t, index, chapters, completed, titles, stopwords)
 
-	chapters[7] = "# 雾散\n宛如旧梦惊醒，他没有说话。\n风停了。"
+	chapters[7] = "# Sương tan\nTựa như giấc mơ cũ, hắn không nói gì.\nGió ngừng."
 	if err := st.Drafts.SaveFinalChapter(7, chapters[7]); err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +45,7 @@ func TestStyleStatsIndexAppendRewriteAndRemove(t *testing.T) {
 	completed = append(completed, 7)
 	assertStyleStatsIndexMatchesCompute(t, index, chapters, completed, titles, stopwords)
 
-	chapters[2] = "# 云涌\n黎明时，她心头一沉。\n改写后的长句只在这一章出现，不应成为跨章复读。\n风停了。"
+	chapters[2] = "# Mây cuộn\nRạng sáng, tim cô chợt hẫng.\nCâu dài viết lại chỉ xuất hiện ở chương này nên không tính là đọc lại.\nGió ngừng."
 	if err := st.Drafts.SaveFinalChapter(2, chapters[2]); err != nil {
 		t.Fatal(err)
 	}
