@@ -28,13 +28,13 @@ type ConceptLocation struct {
 
 // CharacterDesign — thiết kế trực quan một nhân vật.
 type CharacterDesign struct {
-	Name            string   `json:"name"`
-	Appearance      string   `json:"appearance"`       // ngoại hình (VI)
-	Wardrobe        string   `json:"wardrobe"`         // trang phục (VI)
-	Palette         []string `json:"palette"`          // bảng màu nhân vật
-	KeyArtPrompt    string   `json:"key_art_prompt"`   // prompt key-art (EN)
-	TurnaroundPrompt string  `json:"turnaround_prompt"` // prompt turnaround (EN)
-	NegativePrompt  string   `json:"negative_prompt"`  // negative prompt (EN)
+	Name             string   `json:"name"`
+	Appearance       string   `json:"appearance"`        // ngoại hình (VI)
+	Wardrobe         string   `json:"wardrobe"`          // trang phục (VI)
+	Palette          []string `json:"palette"`           // bảng màu nhân vật
+	KeyArtPrompt     string   `json:"key_art_prompt"`    // prompt key-art (EN)
+	TurnaroundPrompt string   `json:"turnaround_prompt"` // prompt turnaround (EN)
+	NegativePrompt   string   `json:"negative_prompt"`   // negative prompt (EN)
 }
 
 // PropResult — bảng đạo cụ chủ chốt.
@@ -44,10 +44,10 @@ type PropResult struct {
 
 type PropDesign struct {
 	Name           string `json:"name"`            // tên đạo cụ (VI)
-	Description     string `json:"description"`     // mô tả (VI)
-	Significance    string `json:"significance"`    // vai trò trong truyện (VI)
-	ImagePrompt     string `json:"image_prompt"`    // prompt sinh ảnh (EN)
-	NegativePrompt  string `json:"negative_prompt"` // negative prompt (EN)
+	Description    string `json:"description"`     // mô tả (VI)
+	Significance   string `json:"significance"`    // vai trò trong truyện (VI)
+	ImagePrompt    string `json:"image_prompt"`    // prompt sinh ảnh (EN)
+	NegativePrompt string `json:"negative_prompt"` // negative prompt (EN)
 }
 
 // ConsistencyBible — khóa token trực quan chuẩn, tiêm vào mọi prompt hạ nguồn.
@@ -61,7 +61,7 @@ type ConsistencyBible struct {
 
 type ConsistencyToken struct {
 	Name            string `json:"name"`
-	CanonicalPrompt string `json:"canonical_prompt"`   // mô tả cố định (EN)
+	CanonicalPrompt string `json:"canonical_prompt"` // mô tả cố định (EN)
 	SeedHint        string `json:"seed_hint,omitempty"`
 	Notes           string `json:"notes,omitempty"` // VI
 }
@@ -89,12 +89,12 @@ type StoryboardScene struct {
 
 type Shot struct {
 	ShotID         string `json:"shot_id"`
-	Description    string `json:"description"`    // diễn biến shot (VI)
-	CameraAngle    string `json:"camera_angle"`   // góc máy (VI/EN ngắn)
-	Movement       string `json:"movement"`       // chuyển động máy (VI)
-	DurationSec    int    `json:"duration_sec"`   // thời lượng ước tính
-	ImagePrompt    string `json:"image_prompt"`   // prompt sinh ảnh (EN)
-	VideoPrompt    string `json:"video_prompt"`   // prompt sinh video (EN)
+	Description    string `json:"description"`  // diễn biến shot (VI)
+	CameraAngle    string `json:"camera_angle"` // góc máy (VI/EN ngắn)
+	Movement       string `json:"movement"`     // chuyển động máy (VI)
+	DurationSec    int    `json:"duration_sec"` // thời lượng ước tính
+	ImagePrompt    string `json:"image_prompt"` // prompt sinh ảnh (EN)
+	VideoPrompt    string `json:"video_prompt"` // prompt sinh video (EN)
 	NegativePrompt string `json:"negative_prompt,omitempty"`
 	Dialogue       string `json:"dialogue,omitempty"` // lời thoại (VI)
 }

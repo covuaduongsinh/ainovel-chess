@@ -182,8 +182,8 @@ func TestCloseWaitsForRegisteredAsyncWork(t *testing.T) {
 // Cả hai trường hợp đều phải nâng cấp được, lấy tên người dùng đã đặt.
 func TestUpgradeProjectLegacyRenamedBook(t *testing.T) {
 	for name, tc := range map[string]struct{ premise, synopsis string }{
-		"đổi tên":        {"# Tên cũ\n\n## Xung đột cốt lõi\n\nMâu thuẫn chính.", "Mâu thuẫn chính."},
-		"thiếu mục":      {"# Tên mới\n\n## Mục tiêu nhân vật chính\n\nSống sót.", "Tên mới"},
+		"đổi tên":       {"# Tên cũ\n\n## Xung đột cốt lõi\n\nMâu thuẫn chính.", "Mâu thuẫn chính."},
+		"thiếu mục":     {"# Tên mới\n\n## Mục tiêu nhân vật chính\n\nSống sót.", "Tên mới"},
 		"thiếu tiêu đề": {"Chỉ có văn bản.", "Tên mới"},
 	} {
 		t.Run(name, func(t *testing.T) {

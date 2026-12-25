@@ -109,11 +109,11 @@ func scriptChapter(ctx context.Context, rc *runCtx, ch int) (*ScriptResult, erro
 	}
 
 	payload := map[string]any{
-		"chapter":      ch,
-		"title":        entry.Title,
-		"outline":      entry,
-		"source_kind":  kind,
-		"source":       compact(source, maxChapterRunes),
+		"chapter":             ch,
+		"title":               entry.Title,
+		"outline":             entry,
+		"source_kind":         kind,
+		"source":              compact(source, maxChapterRunes),
 		"characters":          rc.characterPromptTable(),
 		"style_tokens":        rc.styleTokens(),
 		"style_preset":        rc.bible.Preset.Label,

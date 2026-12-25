@@ -128,7 +128,7 @@ type Panel struct {
 	Rect        Rect
 	Shape       PanelShape
 	Corner      Millimeter
-	FullBleed   bool  // tràn ra tận mép bleed ở những cạnh chạm khung trim
+	FullBleed   bool // tràn ra tận mép bleed ở những cạnh chạm khung trim
 	Border      Border
 	Art         image.Image // nil ⇒ vẽ Placeholder
 	ArtFocus    Point       // tâm cắt khi cover-fit; zero value ⇒ {0.5, 0.5}

@@ -43,7 +43,7 @@ type ScriptResult struct {
 // PageSpec — một trang truyện tranh.
 type PageSpec struct {
 	PageNo int     `json:"page_no"`
-	Beat   string  `json:"beat"`             // nhịp/vai trò của trang (VI)
+	Beat   string  `json:"beat"` // nhịp/vai trò của trang (VI)
 	Panels []Panel `json:"panels"`
 	Cliff  string  `json:"cliff,omitempty"`  // cú hích trước khi lật trang (VI)
 	Spread bool    `json:"spread,omitempty"` // trang đôi cho cao trào
@@ -77,7 +77,7 @@ type Balloon struct {
 
 // SFX — chữ tượng thanh.
 type SFX struct {
-	Text   string `json:"text"`   // RẦM! · VÙ · TÍCH TẮC
+	Text   string `json:"text"` // RẦM! · VÙ · TÍCH TẮC
 	Anchor string `json:"anchor"`
 	Scale  string `json:"scale"` // nho | vua | lon
 }

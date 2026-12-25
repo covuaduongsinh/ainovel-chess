@@ -21,7 +21,7 @@ var (
 
 // Err là lỗi có cấu trúc từ API.
 type Err struct {
-	Code       string        // INVALID_ARGUMENT | RESOURCE_EXHAUSTED | IMAGE_SAFETY | HTTP_502…
+	Code       string // INVALID_ARGUMENT | RESOURCE_EXHAUSTED | IMAGE_SAFETY | HTTP_502…
 	Message    string
 	StatusCode int           // 200 với lỗi mức-ứng-dụng (bị chặn an toàn)
 	RetryAfter time.Duration // từ header Retry-After hoặc google.rpc.RetryInfo; 0 = không rõ

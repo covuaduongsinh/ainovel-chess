@@ -195,10 +195,10 @@ type Request struct {
 	Prompt      string // tiếng Anh, đã tiêm token phong cách + mô tả chuẩn nhân vật
 	Negative    string // tiếng Anh; Gemini KHÔNG có trường riêng nên được nối vào cuối Prompt
 	Refs        []RefImage
-	AspectRatio string   // "4:3", "3:2", "16:9"… rỗng = không gửi
-	ImageSize   string   // "1K" | "2K" | "4K"; rỗng = không gửi
-	Model       string   // ghi đè Options.Model cho riêng lần gọi này
-	Thinking    string   // "minimal" (mặc định) | "high"
+	AspectRatio string // "4:3", "3:2", "16:9"… rỗng = không gửi
+	ImageSize   string // "1K" | "2K" | "4K"; rỗng = không gửi
+	Model       string // ghi đè Options.Model cho riêng lần gọi này
+	Thinking    string // "minimal" (mặc định) | "high"
 }
 
 // Result là ảnh trả về.

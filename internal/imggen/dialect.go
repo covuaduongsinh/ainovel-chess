@@ -116,8 +116,8 @@ func (generateContentDialect) parse(raw []byte) (*Result, error) {
 // comic.image.dialect = "interactions" rồi bấm "Kiểm tra kết nối".
 type interactionsDialect struct{}
 
-func (interactionsDialect) name() string        { return "interactions" }
-func (interactionsDialect) path(string) string  { return "/v1beta/interactions" }
+func (interactionsDialect) name() string       { return "interactions" }
+func (interactionsDialect) path(string) string { return "/v1beta/interactions" }
 
 type interReq struct {
 	Model          string      `json:"model"`

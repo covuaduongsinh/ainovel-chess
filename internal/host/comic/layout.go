@@ -20,11 +20,11 @@ type PageLayout struct {
 
 // BalloonAnchor là vùng cho phép đặt một bong bóng, kèm đích của đuôi.
 type BalloonAnchor struct {
-	PanelIndex int            `json:"panel_index"`
-	Order      int            `json:"order"`
-	Rect       comicdraw.Rect `json:"rect"`
+	PanelIndex int             `json:"panel_index"`
+	Order      int             `json:"order"`
+	Rect       comicdraw.Rect  `json:"rect"`
 	Tail       comicdraw.Point `json:"tail"`
-	HasTail    bool           `json:"has_tail"`
+	HasTail    bool            `json:"has_tail"`
 }
 
 // gutterNorm đổi rãnh từ mm sang đơn vị chuẩn hoá theo hai trục.

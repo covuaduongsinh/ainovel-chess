@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	_ "image/jpeg" // đăng ký bộ giải mã JPEG cho image.Decode
 	"image/color"
+	_ "image/jpeg" // đăng ký bộ giải mã JPEG cho image.Decode
 	"image/png"
 	"os"
 	"path/filepath"
