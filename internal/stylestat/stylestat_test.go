@@ -3,116 +3,124 @@ package stylestat
 import (
 	"strings"
 	"testing"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 func chapterWith(body string) string {
-	return "# 标题\n" + body
+	return "# Tiêu đề\n" + body
 }
 
+func repeatChapters(n int, body string) []string {
+	chapters := make([]string, n)
+	for i := range chapters {
+		chapters[i] = chapterWith(body)
+	}
+	return chapters
+}
+
+func patternTotals(s *Stats) map[string]int {
+	got := make(map[string]int)
+	if s != nil {
+		for _, p := range s.Patterns {
+			got[p.Name] = p.Total
+		}
+	}
+	return got
+}
+
+// Mỗi nhóm mẫu xuất hiện đúng một lần trong một chương.
+const allPatternsBody = "Đó không phải là giận dữ, mà là sợ hãi. Cậu chờ trong một thoáng. " +
+	"Ngọn đèn như một con mắt. Cả phòng im lặng. Khóe môi ông khẽ nhếch lên. " +
+	"Tim cậu chợt thắt lại. Cậu thầm nghĩ về ván cờ. Một cảm giác khó tả dâng lên.\nHết.\n"
+
 func TestComputeBelowMinChapters(t *testing.T) {
-	in := Input{Chapters: []string{"a", "b", "c", "d"}}
-	if Compute(in) != nil {
+	if Compute(Input{Chapters: []string{"a", "b", "c", "d"}}) != nil {
 		t.Fatal("below minChapters should return nil")
 	}
 }
 
 func TestComputePatterns(t *testing.T) {
-	body := "他不是愤怒，而是恐惧。沉默了几息。像一盏灯。她眼中闪过慌乱，心头一紧。他觉得这是一种说不出的寒意。\n正文。\n"
-	chapters := make([]string, 6)
-	for i := range chapters {
-		chapters[i] = chapterWith(body)
-	}
-	s := Compute(Input{Chapters: chapters})
-	if s == nil {
-		t.Fatal("expected stats")
-	}
-	want := map[string]int{
-		"Câu chỉnh sửa 'không phải… mà là…'":                         6,
-		"Lượng từ thời gian 'X hơi thở/X thoáng'":                    6,
-		"So sánh 'như một/như thể/tựa như/tựa'":                      6,
-		"Nhịp im lặng 'im lặng/không nói/không quay đầu'":            6,
-		"Mẫu thần thái 'ánh mắt loé/khoé môi nhếch/cắn môi'":         6,
-		"Phản ứng cơ thể 'tim thắt lại/người run/hít ngụm khí lạnh'": 6,
-		"Dấu hiệu suy nghĩ 'thầm nghĩ/nhận ra/cảm thấy'":             6,
-		"Sáo ngữ trừu tượng 'một cảm giác khó tả/ý nghĩa nằm ở'":     6,
-	}
-	for _, p := range s.Patterns {
-		if w, ok := want[p.Name]; ok && p.Total != w {
-			t.Errorf("%s total: got %d want %d", p.Name, p.Total, w)
-		}
-		if p.PerChapter != 1.0 {
-			t.Errorf("%s per_chapter: got %v want 1.0", p.Name, p.PerChapter)
+	s := Compute(Input{Chapters: repeatChapters(6, allPatternsBody)})
+	got := patternTotals(s)
+	for _, def := range patternDefs {
+		if got[def.name] != 6 {
+			t.Errorf("%s: got %d want 6", def.name, got[def.name])
 		}
 	}
-	if len(s.Patterns) != len(want) {
-		t.Errorf("want %d pattern classes, got %d: %+v", len(want), len(s.Patterns), s.Patterns)
+	if len(patternDefs) != 8 {
+		t.Errorf("want 8 pattern classes, got %d", len(patternDefs))
+	}
+}
+
+func TestComputePatternsAcceptsDecomposedUnicode(t *testing.T) {
+	s := Compute(Input{Chapters: repeatChapters(6, norm.NFD.String(allPatternsBody))})
+	if len(patternTotals(s)) != len(patternDefs) {
+		t.Fatalf("văn bản dạng NFD phải đếm như NFC: %+v", patternTotals(s))
+	}
+}
+
+// Khớp theo ranh giới từ tiếng Việt: "nhưng một" không phải ví von "như một".
+func TestComputePatternsRespectsWordBoundaries(t *testing.T) {
+	s := Compute(Input{Chapters: repeatChapters(6, "Nhưng một hôm trời mưa. Cậu không phải đi học. Mẹ mà biết thì mệt.\n")})
+	if got := patternTotals(s); len(got) != 0 {
+		t.Fatalf("không được khớp nhầm: %+v", got)
 	}
 }
 
 func TestComputeTopPhrasesWithStopwords(t *testing.T) {
-	// "Thanh Vân Sơn Điên" xuất hiện tần số cao; "Lục Cửu Uyên" là tên nhân vật cần được lọc
-	line := "众人望向青云山巅，陆九渊负手而立。\n"
-	chapters := make([]string, 10)
-	for i := range chapters {
-		chapters[i] = chapterWith(strings.Repeat(line, 3))
-	}
-	s := Compute(Input{Chapters: chapters, Stopwords: []string{"陆九渊"}})
-	if s == nil {
-		t.Fatal("expected stats")
-	}
-	var hasMountain, hasName bool
+	line := "Mọi người nhìn lên đỉnh núi Thanh Vân, Lục Cửu Uyên đứng chắp tay.\n"
+	s := Compute(Input{Chapters: repeatChapters(10, strings.Repeat(line, 3)), Stopwords: []string{"Lục Cửu Uyên"}})
+	var hasMountain bool
 	for _, p := range s.TopPhrases {
-		if strings.Contains(p.Text, "青云山") {
+		if strings.Contains(p.Text, "đỉnh núi thanh vân") {
 			hasMountain = true
 		}
-		if strings.Contains(p.Text, "九渊") || strings.Contains(p.Text, "陆九") {
-			hasName = true
+		for _, bad := range []string{"cửu", "uyên", ","} {
+			if strings.Contains(p.Text, bad) {
+				t.Errorf("cụm phải loại tên nhân vật và không vượt dấu câu: %q", p.Text)
+			}
 		}
 	}
 	if !hasMountain {
-		t.Errorf("expected 青云山 phrase mined, got %+v", s.TopPhrases)
-	}
-	if hasName {
-		t.Errorf("character name should be filtered, got %+v", s.TopPhrases)
+		t.Errorf("expected phrase mined, got %+v", s.TopPhrases)
 	}
 }
 
 func TestComputeRepeatedSentences(t *testing.T) {
-	motto := "此生未能远行，望你替我看看远方的山海。"
+	motto := "Đời này ta không thể đi xa, hãy thay ta ngắm núi biển"
 	chapters := make([]string, 6)
 	for i := range chapters {
-		body := "平常正文，没有什么重复。\n"
-		if i%2 == 0 {
-			body += motto + "\n"
+		body := "Một ngày bình thường. Không có gì lặp lại cả.\n"
+		switch i {
+		case 0:
+			body += motto + ".\n"
+		case 2:
+			body += "“" + motto + "!”\n"
+		case 4:
+			body += "— " + motto + "…\n"
 		}
 		chapters[i] = chapterWith(body)
 	}
 	s := Compute(Input{Chapters: chapters})
-	if s == nil {
-		t.Fatal("expected stats")
-	}
-	if len(s.RepeatedSentences) == 0 {
-		t.Fatalf("expected repeated sentence, got none")
+	if len(s.RepeatedSentences) != 1 {
+		t.Fatalf("chỉ câu dài được lặp mới tính: %+v", s.RepeatedSentences)
 	}
 	got := s.RepeatedSentences[0]
-	if got.Chapters != 3 || got.Count != 3 {
+	if got.Chapters != 3 || got.Count != 3 || !strings.HasPrefix(got.Text, "Đời này") {
 		t.Errorf("repeated sentence: %+v", got)
-	}
-	if !strings.HasPrefix(got.Text, "此生未能远行") {
-		t.Errorf("text: %q", got.Text)
 	}
 }
 
 func TestComputeEndingAndOpening(t *testing.T) {
-	short := chapterWith("一整夜没有睡。\n正文很长很长很长。\n他走了。")
-	long := chapterWith("白天的事。\n正文。\n这是一个非常非常非常长的结尾句子，远远超过三十个字符的阈值长度，用来测试中位数。")
-	chapters := []string{short, short, short, long, long}
-	s := Compute(Input{Chapters: chapters})
-	if s == nil {
-		t.Fatal("expected stats")
-	}
+	short := "Chương 1: Ván cờ\n\nSáng sớm hôm ấy, cậu tỉnh dậy.\nThân bài rất dài.\nCậu đi rồi."
+	long := chapterWith("Chuyện giữa trưa.\nThân bài.\nĐây là một câu kết rất dài, dài hơn hẳn ngưỡng mười lăm từ, được viết ra chỉ để kiểm tra trung vị.")
+	s := Compute(Input{Chapters: []string{short, short, short, long, long}})
 	if s.Ending.ShortRatio != 0.6 {
 		t.Errorf("short_ratio: got %v want 0.6", s.Ending.ShortRatio)
+	}
+	if s.Ending.MedianWords != 3 {
+		t.Errorf("median_words: got %v want 3", s.Ending.MedianWords)
 	}
 	if s.OpeningTimeRate != 0.6 {
 		t.Errorf("opening_time_rate: got %v want 0.6", s.OpeningTimeRate)
@@ -122,7 +130,7 @@ func TestComputeEndingAndOpening(t *testing.T) {
 func TestComputeTitleFormats(t *testing.T) {
 	chapters := make([]string, 5)
 	for i := range chapters {
-		chapters[i] = chapterWith("正文。")
+		chapters[i] = chapterWith("Thân bài.")
 	}
 	// dùng lẫn → báo cáo
 	s := Compute(Input{Chapters: chapters, Titles: []string{"第一章 风起", "云涌", "第3章 雷动"}})

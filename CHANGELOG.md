@@ -8,6 +8,14 @@ Nhật ký này tập trung vào các thay đổi của **bản Việt hóa** so
 
 ## [Chưa phát hành]
 
+### Sửa thống kê văn phong tiếng Việt
+
+Kế hoạch: [docs/plans/2026-12-25-thong-ke-van-phong-tieng-viet.md](docs/plans/2026-12-25-thong-ke-van-phong-tieng-viet.md).
+
+- `style_stats` trước đây chỉ khớp chữ Hán nên gần như không phát hiện gì trong văn tiếng Việt. Nay tám
+  loại mẫu câu, cụm từ cửa miệng (3–6 từ), câu lặp và nhịp mở chương đều tính trên tiếng Việt.
+- Độ dài câu kết đo theo từ: "kết ngắn" là ≤ 15 từ, trường `median_runes` đổi thành `median_words`.
+
 ### Đồng bộ upstream `voocel/ainovel-cli` (tới `25bd75c`, 2026-11-28)
 
 Kế hoạch: [docs/plans/2026-12-25-dong-bo-upstream.md](docs/plans/2026-12-25-dong-bo-upstream.md).

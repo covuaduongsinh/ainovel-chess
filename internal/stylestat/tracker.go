@@ -3,6 +3,7 @@ package stylestat
 import (
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/voocel/ainovel-cli/internal/utils"
@@ -30,7 +31,7 @@ type chapterStats struct {
 	text        string
 	patterns    []int
 	sentences   map[string]int
-	endingRunes int
+	endingWords int
 	hasEnding   bool
 	openingTime bool
 }
@@ -187,7 +188,7 @@ func (t *Tracker) snapshot(titles, stopwords []string) *Stats {
 			continue
 		}
 		stats.RepeatedSentences = append(stats.RepeatedSentences, SentenceStat{
-			Text:     utils.TruncateRunes(sentence, 40),
+			Text:     utils.TruncateRunes(sentence, 80),
 			Chapters: aggregate.chapters,
 			Count:    aggregate.count,
 		})
@@ -208,8 +209,8 @@ func (t *Tracker) snapshot(titles, stopwords []string) *Stats {
 		if !chapter.hasEnding {
 			continue
 		}
-		endingLengths = append(endingLengths, chapter.endingRunes)
-		if chapter.endingRunes <= shortEndingRunes {
+		endingLengths = append(endingLengths, chapter.endingWords)
+		if chapter.endingWords <= shortEndingWords {
 			shortEndings++
 		}
 	}
@@ -217,7 +218,7 @@ func (t *Tracker) snapshot(titles, stopwords []string) *Stats {
 		sort.Ints(endingLengths)
 		stats.Ending = EndingStat{
 			ShortRatio:  round2(float64(shortEndings) / float64(len(endingLengths))),
-			MedianRunes: endingLengths[len(endingLengths)/2],
+			MedianWords: endingLengths[len(endingLengths)/2],
 		}
 	}
 
@@ -232,14 +233,15 @@ func analyzeChapter(text string) chapterStats {
 		patterns:  make([]int, len(patternDefs)),
 		sentences: chapterSentenceCounts(text),
 	}
+	normalized := normalizeText(text)
 	for i, def := range patternDefs {
-		stats.patterns[i] = len(def.re.FindAllStringIndex(text, -1))
+		stats.patterns[i] = countMatches(def.re, normalized)
 	}
 	if ending := lastNonEmptyLine(text); ending != "" {
-		stats.endingRunes = len([]rune(ending))
+		stats.endingWords = len(strings.Fields(ending))
 		stats.hasEnding = true
 	}
-	stats.openingTime = openingTimeRe.MatchString(firstParagraph(text))
+	stats.openingTime = opensWithTime(text)
 	return stats
 }
 
@@ -247,7 +249,7 @@ func chapterSentenceCounts(text string) map[string]int {
 	counts := make(map[string]int)
 	for _, sentence := range sentenceSplit.Split(text, -1) {
 		sentence = trimWrappedQuotes(sentence)
-		if len([]rune(sentence)) < 12 {
+		if len(strings.Fields(sentence)) < repeatedSentenceWords {
 			continue
 		}
 		counts[sentence]++

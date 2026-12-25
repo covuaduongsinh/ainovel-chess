@@ -547,7 +547,7 @@ func TestCommitChapterRefreshesSharedStyleStatsAfterRewrite(t *testing.T) {
 	if err := s.Progress.SetFlow(domain.FlowRewriting); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Drafts.SaveDraft(2, "# Chương 2\n他不是退缩，而是在等待。\n改写后的故事继续。"); err != nil {
+	if err := s.Drafts.SaveDraft(2, "# Chương 2\nCậu không phải lùi bước, mà là đang chờ.\nCâu chuyện sau khi viết lại vẫn tiếp diễn."); err != nil {
 		t.Fatal(err)
 	}
 	args, _ := json.Marshal(map[string]any{
