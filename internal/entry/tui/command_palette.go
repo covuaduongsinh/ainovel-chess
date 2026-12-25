@@ -14,6 +14,8 @@ type commandPaletteItem struct {
 	Usage       string
 	Description string
 	AutoExecute bool
+	NeedsIdle   bool
+	Unavailable string
 }
 
 func builtinCommandItems() []commandPaletteItem {
@@ -77,7 +79,25 @@ func (m *Model) clearCommandPalette() {
 	m.compActive = false
 }
 
+// syncCommandInputHighlight dùng lại registry lệnh để nhận diện token đầu tiên. Chỉ ghi lệnh đầy đủ đã đăng ký;
+// lúc render cuối chỉ tô màu token này, tham số giữ màu chữ thường.
+func (m *Model) syncCommandInputHighlight() {
+	m.commandToken = ""
+	fields := strings.Fields(m.textarea.Value())
+	if len(fields) == 0 || !strings.HasPrefix(fields[0], "/") {
+		return
+	}
+	command, ok := parseSlashCommand(fields[0])
+	if !ok {
+		return
+	}
+	if _, registered := commandRegistryInstance().Find(command.name); registered {
+		m.commandToken = fields[0]
+	}
+}
+
 func (m *Model) updateCommandPalette() {
+	m.syncCommandInputHighlight()
 	text := strings.TrimSpace(m.textarea.Value())
 	if !strings.HasPrefix(text, "/") {
 		m.clearCommandPalette()
@@ -115,10 +135,40 @@ func (m *Model) acceptCommandCompletion() (commandPaletteItem, bool) {
 	m.textarea.Reset()
 	m.textarea.SetValue("/" + item.Name + " ")
 	m.textarea.CursorEnd()
+	m.syncCommandInputHighlight()
 	m.compItems = nil
 	m.compIdx = 0
 	m.compActive = false
 	return item, true
+}
+
+// commandUnavailable quyết định theo trạng thái hiện tại, lúc thực thi vẫn kiểm lại, không tin snapshot lúc tạo ứng viên.
+func (m Model) commandUnavailable(needsIdle bool) string {
+	if !needsIdle {
+		return ""
+	}
+	if m.abortPending || m.snapshot.RuntimeState == "pausing" {
+		return "Đang tạm dừng, hãy chờ tạm dừng xong rồi thử lại"
+	}
+	if m.starting {
+		return "Đang khởi động sáng tác, hãy chờ khởi động xong rồi thử lại"
+	}
+	if m.snapshot.IsRunning {
+		if m.compActive {
+			return "Esc đóng panel, bấm Esc lần nữa để tạm dừng; chờ tạm dừng xong"
+		}
+		return "Hãy bấm Esc để tạm dừng sáng tác, chờ tạm dừng xong rồi thử lại"
+	}
+	return ""
+}
+
+// commandPaletteItems chiếu khả dụng lúc render, trong khi panel mở cũng đổi theo trạng thái chạy.
+func (m Model) commandPaletteItems() []commandPaletteItem {
+	items := slices.Clone(m.compItems)
+	for i := range items {
+		items[i].Unavailable = m.commandUnavailable(items[i].NeedsIdle)
+	}
+	return items
 }
 
 func renderCommandPalette(width int, items []commandPaletteItem, cursor int) string {
@@ -162,7 +212,12 @@ func renderCommandPalette(width int, items []commandPaletteItem, cursor int) str
 		name := nameRenderer.Render(item.Name)
 		// truncateWidth cắt theo chiều rộng hiển thị (ký tự CJK tính 2 cột); dùng truncate sẽ tính theo số rune,
 		// chiều rộng thực tế trong ngữ cảnh CJK = 2 lần mong đợi, gây tràn cửa sổ bật lên.
-		desc := truncateWidth(item.Description, max(12, contentW-18))
+		description := item.Description
+		if item.Unavailable != "" {
+			description = "tạm không dùng được · " + description
+			descRenderer = mutedStyle
+		}
+		desc := truncateWidth(description, max(12, contentW-18))
 		descText := descRenderer.Render(desc)
 		line := prefix + name
 		gap := contentW - lipgloss.Width(line) - lipgloss.Width(descText)
@@ -175,14 +230,19 @@ func renderCommandPalette(width int, items []commandPaletteItem, cursor int) str
 	if selectedIdx < 0 || selectedIdx >= len(visible) {
 		selectedIdx = 0
 	}
-	hint := mutedStyle.Render("↑↓ chọn · Tab/Enter chấp nhận · Esc đóng")
+	hint := "↑↓ chọn · Tab/Enter chấp nhận · Esc đóng"
+	if unavailable := visible[selectedIdx].Unavailable; unavailable != "" {
+		hint = unavailable
+	}
 	usage := "Usage: " + visible[selectedIdx].Usage
 	if remaining > 0 {
 		usage = usage + " · Còn " + strconv.Itoa(remaining) + " lệnh nữa"
 	}
 	usageLine := mutedStyle.Render(truncateWidth(usage, contentW))
 	body = append(body, usageLine+strings.Repeat(" ", max(0, contentW-lipgloss.Width(usageLine))))
-	body = append(body, hint+strings.Repeat(" ", max(0, contentW-lipgloss.Width(hint))))
+	for _, line := range wrapRunes(hint, contentW) {
+		body = append(body, mutedStyle.Render(line)+strings.Repeat(" ", max(0, contentW-lipgloss.Width(line))))
+	}
 
 	return renderPaddedModalFrame(boxW, len(body)+2, "Lệnh", "", body)
 }

@@ -3,6 +3,8 @@ package exp
 import (
 	"fmt"
 	"strings"
+
+	"github.com/voocel/ainovel-cli/internal/domain"
 )
 
 // renderMD Ghep noi cac chuong thanh Markdown.
@@ -13,7 +15,7 @@ import (
 //   - Moi chuong -> "## Chuong N — Title" (hoac "## Chuong N")
 //
 // Thu tu chuong do chapters quyet dinh; bodies/titleIdx/locations xu ly theo "khong co thi
-// giam cap". Body duoc TrimSpace + stripChapterTitleHeader de tranh lap tieu de chuong.
+// giam cap". Body duoc TrimSpace + domain.ChapterBody de tranh lap tieu de chuong.
 func renderMD(
 	novelName string,
 	chapters []int,
@@ -47,7 +49,7 @@ func renderMD(
 			fmt.Fprintf(&b, "## Chuong %d\n\n", ch)
 		}
 
-		body := stripChapterTitleHeader(strings.TrimSpace(bodies[ch]), title)
+		body := domain.ChapterBody(strings.TrimSpace(bodies[ch]), title)
 		b.WriteString(body)
 		b.WriteString("\n")
 		if i < len(chapters)-1 {

@@ -1,0 +1,260 @@
+package revision
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/voocel/ainovel-cli/internal/chapterfacts"
+	"github.com/voocel/ainovel-cli/internal/domain"
+	"github.com/voocel/ainovel-cli/internal/store"
+)
+
+// Projector dựng lại mọi trạng thái dẫn xuất cấp chương từ bản ghi chương.
+type Projector struct{ store *store.Store }
+
+func NewProjector(st *store.Store) *Projector { return &Projector{store: st} }
+
+type projection struct {
+	summaries     []domain.ChapterSummary
+	timeline      []domain.TimelineEvent
+	foreshadow    []domain.ForeshadowEntry
+	relationships []domain.RelationshipEntry
+	stateChanges  []domain.StateChange
+	wordCounts    map[int]int
+	totalWords    int
+	hookHistory   []string
+	strandHistory []string
+	style         domain.AuthorRevisionStyle
+}
+
+// ValidateRecords kiểm tra toàn bộ tập bản ghi chương có phát lại xác định được không, không ghi phép chiếu nào.
+func ValidateRecords(records []domain.ChapterRecord) error {
+	records, err := prepareRecords(records)
+	if err != nil {
+		return err
+	}
+	_, _, _, _, err = projectWorld(records)
+	return err
+}
+
+func prepareRecords(records []domain.ChapterRecord) ([]domain.ChapterRecord, error) {
+	records = slices.Clone(records)
+	slices.SortFunc(records, func(a, b domain.ChapterRecord) int { return a.Chapter - b.Chapter })
+	for _, record := range records {
+		// bản ghi legacy dựng từ trạng thái store bản cũ, chỉ chịu hợp đồng thời đó; Validate là hợp đồng cho đầu ra mô hình mới.
+		if record.Origin == domain.ChapterOriginLegacy {
+			continue
+		}
+		if err := chapterfacts.Validate(record.Facts); err != nil {
+			return nil, fmt.Errorf("sự thật chương %d không hợp lệ: %w", record.Chapter, err)
+		}
+	}
+	return records, nil
+}
+
+func (p *Projector) build(records []domain.ChapterRecord) (projection, error) {
+	records, err := prepareRecords(records)
+	if err != nil {
+		return projection{}, err
+	}
+
+	timeline, ledger, relationships, changes, err := projectWorld(records)
+	if err != nil {
+		return projection{}, err
+	}
+	result := projection{
+		timeline: timeline, foreshadow: ledger, relationships: relationships,
+		stateChanges: changes,
+		wordCounts:   make(map[int]int, len(records)), style: projectStyle(records),
+	}
+	for _, record := range records {
+		facts := record.Facts
+		result.summaries = append(result.summaries, domain.ChapterSummary{
+			Chapter: record.Chapter, Title: facts.Title, Summary: facts.Summary,
+			Characters: facts.Characters, KeyEvents: facts.KeyEvents,
+		})
+		count := domain.WordCount(record.Content)
+		result.wordCounts[record.Chapter] = count
+		result.totalWords += count
+		setChapterHistory(&result.hookHistory, record.Chapter, facts.HookType)
+		setChapterHistory(&result.strandHistory, record.Chapter, facts.DominantStrand)
+	}
+	return result, nil
+}
+
+func (p *Projector) Apply(records []domain.ChapterRecord) error {
+	result, err := p.build(records)
+	if err != nil {
+		return err
+	}
+
+	for _, summary := range result.summaries {
+		if err := p.store.Summaries.SaveSummary(summary); err != nil {
+			return fmt.Errorf("lưu tóm tắt chương %d: %w", summary.Chapter, err)
+		}
+	}
+	if err := p.store.World.SaveTimeline(result.timeline); err != nil {
+		return fmt.Errorf("dựng lại dòng thời gian: %w", err)
+	}
+	if err := p.store.World.SaveForeshadowLedger(result.foreshadow); err != nil {
+		return fmt.Errorf("dựng lại sổ phục bút: %w", err)
+	}
+	if err := p.store.World.SaveRelationships(result.relationships); err != nil {
+		return fmt.Errorf("dựng lại quan hệ nhân vật: %w", err)
+	}
+	if err := p.store.World.SaveStateChanges(result.stateChanges); err != nil {
+		return fmt.Errorf("dựng lại thay đổi trạng thái: %w", err)
+	}
+	if err := p.updateProgress(result); err != nil {
+		return err
+	}
+	if err := p.store.World.SaveAuthorRevisionStyle(result.style); err != nil {
+		return fmt.Errorf("lưu văn phong sửa đổi của người dùng: %w", err)
+	}
+	return nil
+}
+
+func projectWorld(records []domain.ChapterRecord) ([]domain.TimelineEvent, []domain.ForeshadowEntry, []domain.RelationshipEntry, []domain.StateChange, error) {
+	var timeline []domain.TimelineEvent
+	var changes []domain.StateChange
+	ledger := make([]domain.ForeshadowEntry, 0)
+	foreshadowIndex := make(map[string]int)
+	relationships := make(map[string]domain.RelationshipEntry)
+
+	for _, record := range records {
+		chapter := record.Chapter
+		for _, event := range record.Facts.TimelineEvents {
+			event.Chapter = chapter
+			timeline = append(timeline, event)
+		}
+		for _, change := range record.Facts.StateChanges {
+			change.Chapter = chapter
+			changes = append(changes, change)
+		}
+		for _, relation := range record.Facts.RelationshipChanges {
+			relation.Chapter = chapter
+			relationships[relationshipKey(relation.CharacterA, relation.CharacterB)] = relation
+		}
+		for _, update := range record.Facts.ForeshadowUpdates {
+			idx, exists := foreshadowIndex[update.ID]
+			switch update.Action {
+			case "plant":
+				if strings.TrimSpace(update.ID) == "" {
+					return nil, nil, nil, nil, fmt.Errorf("plant phục bút chương %d thiếu id", chapter)
+				}
+				if exists {
+					if ledger[idx].Description == "" {
+						ledger[idx].Description = update.Description
+					}
+					continue
+				}
+				foreshadowIndex[update.ID] = len(ledger)
+				ledger = append(ledger, domain.ForeshadowEntry{ID: update.ID, Description: update.Description, PlantedAt: chapter, Status: "planted"})
+			case "advance":
+				if !exists {
+					return nil, nil, nil, nil, fmt.Errorf("chương %d đẩy phục bút không xác định %q", chapter, update.ID)
+				}
+				ledger[idx].Status = "advanced"
+			case "resolve":
+				if !exists {
+					return nil, nil, nil, nil, fmt.Errorf("chương %d thu hồi phục bút không xác định %q", chapter, update.ID)
+				}
+				ledger[idx].Status = "resolved"
+				ledger[idx].ResolvedAt = chapter
+			default:
+				return nil, nil, nil, nil, fmt.Errorf("thao tác phục bút chương %d không hợp lệ: %q", chapter, update.Action)
+			}
+		}
+	}
+
+	relationList := make([]domain.RelationshipEntry, 0, len(relationships))
+	for _, relation := range relationships {
+		relationList = append(relationList, relation)
+	}
+	slices.SortFunc(relationList, func(a, b domain.RelationshipEntry) int {
+		return strings.Compare(relationshipKey(a.CharacterA, a.CharacterB), relationshipKey(b.CharacterA, b.CharacterB))
+	})
+	return timeline, ledger, relationList, changes, nil
+}
+
+func (p *Projector) updateProgress(result projection) error {
+	progress, err := p.store.Progress.Load()
+	if err != nil {
+		return fmt.Errorf("đọc tiến độ: %w", err)
+	}
+	if progress == nil {
+		return fmt.Errorf("progress chưa khởi tạo")
+	}
+	progress.ChapterWordCounts = result.wordCounts
+	progress.TotalWordCount = result.totalWords
+	progress.HookHistory = result.hookHistory
+	progress.StrandHistory = result.strandHistory
+	if err := p.store.Progress.Save(progress); err != nil {
+		return fmt.Errorf("cập nhật phép chiếu tiến độ chương: %w", err)
+	}
+	return nil
+}
+
+func projectStyle(records []domain.ChapterRecord) domain.AuthorRevisionStyle {
+	style := domain.AuthorRevisionStyle{}
+	style.Prose = appendUnique(style.Prose, collectStyle(records, func(s domain.StyleDelta) []string { return s.Prose })...)
+	style.Taboos = appendUnique(style.Taboos, collectStyle(records, func(s domain.StyleDelta) []string { return s.Taboos })...)
+	voiceIndex := make(map[string]int)
+	for _, record := range records {
+		if record.Origin == domain.ChapterOriginUser && record.AcceptedAt.After(style.UpdatedAt) {
+			style.UpdatedAt = record.AcceptedAt
+		}
+		for _, voice := range record.StyleDelta.Dialogue {
+			idx, exists := voiceIndex[voice.Name]
+			if !exists {
+				idx = len(style.Dialogue)
+				voiceIndex[voice.Name] = idx
+				style.Dialogue = append(style.Dialogue, domain.CharacterVoice{Name: voice.Name})
+			}
+			style.Dialogue[idx].Rules = appendUnique(style.Dialogue[idx].Rules, voice.Rules...)
+		}
+	}
+	return style
+}
+
+func collectStyle(records []domain.ChapterRecord, selectItems func(domain.StyleDelta) []string) []string {
+	var out []string
+	for _, record := range records {
+		out = append(out, selectItems(record.StyleDelta)...)
+	}
+	return out
+}
+
+func appendUnique(dst []string, values ...string) []string {
+	seen := make(map[string]bool, len(dst)+len(values))
+	for _, value := range dst {
+		seen[value] = true
+	}
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		dst = append(dst, value)
+	}
+	return dst
+}
+
+func relationshipKey(a, b string) string {
+	if a > b {
+		a, b = b, a
+	}
+	return a + "|" + b
+}
+
+func setChapterHistory(history *[]string, chapter int, value string) {
+	if value == "" {
+		return
+	}
+	for len(*history) < chapter {
+		*history = append(*history, "")
+	}
+	(*history)[chapter-1] = value
+}

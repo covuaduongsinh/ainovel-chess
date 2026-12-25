@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"unicode/utf8"
 
 	"github.com/voocel/agentcore/schema"
 	"github.com/voocel/ainovel-cli/internal/domain"
@@ -46,7 +45,6 @@ func (t *DraftChapterTool) Schema() map[string]any {
 	)
 }
 
-
 func (t *DraftChapterTool) Execute(_ context.Context, args json.RawMessage) (json.RawMessage, error) {
 	var a struct {
 		Chapter int    `json:"chapter"`
@@ -68,9 +66,16 @@ func (t *DraftChapterTool) Execute(_ context.Context, args json.RawMessage) (jso
 	if err := EnsureChapterExpanded(t.store, a.Chapter); err != nil {
 		return nil, err
 	}
-	if t.store.Progress.IsChapterCompleted(a.Chapter) {
+	completed, err := t.store.Progress.IsChapterCompleted(a.Chapter)
+	if err != nil {
+		return nil, fmt.Errorf("load progress: %w: %w", errs.ErrStoreRead, err)
+	}
+	if completed {
 		// đường dẫn trau chuốt/viết lại: chương tuy đã hoàn thành nhưng vẫn trong pending_rewrites, cho phép ghi đè bản nháp
-		progress, _ := t.store.Progress.Load()
+		progress, err := t.store.Progress.Load()
+		if err != nil {
+			return nil, fmt.Errorf("load progress: %w: %w", errs.ErrStoreRead, err)
+		}
 		inRewriteQueue := progress != nil && slices.Contains(progress.PendingRewrites, a.Chapter)
 		if !inRewriteQueue {
 			return json.Marshal(map[string]any{
@@ -104,7 +109,7 @@ func (t *DraftChapterTool) Execute(_ context.Context, args json.RawMessage) (jso
 			"written":    true,
 			"chapter":    a.Chapter,
 			"mode":       "append",
-			"word_count": utf8.RuneCountInString(full),
+			"word_count": domain.WordCount(full),
 			"next_step":  "Đầu tiên read_chapter(source=draft) đọc lại bản nháp, sau đó gọi check_consistency, cuối cùng commit_chapter",
 		})
 	default: // write
@@ -121,7 +126,7 @@ func (t *DraftChapterTool) Execute(_ context.Context, args json.RawMessage) (jso
 			"written":    true,
 			"chapter":    a.Chapter,
 			"mode":       "write",
-			"word_count": utf8.RuneCountInString(a.Content),
+			"word_count": domain.WordCount(a.Content),
 			"next_step":  "Đầu tiên read_chapter(source=draft) đọc lại bản nháp, sau đó gọi check_consistency, cuối cùng commit_chapter",
 		})
 	}

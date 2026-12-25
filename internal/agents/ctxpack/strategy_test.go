@@ -2,6 +2,9 @@ package ctxpack
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -11,65 +14,18 @@ import (
 	storepkg "github.com/voocel/ainovel-cli/internal/store"
 )
 
-func TestStoreSummaryCompactApplyUsesPersistentStoreData(t *testing.T) {
+func TestWriterRestoreIncludesOptionalDataWarnings(t *testing.T) {
 	s := seededWriterStore(t)
-	strategy := NewStoreSummaryCompact(StoreSummaryCompactConfig{
-		Store:              s,
-		KeepRecentTokens:   80,
-		SummaryTokenBudget: 2000,
-	})
-
-	msgs := []agentcore.AgentMessage{
-		agentcore.UserMsg(strings.Repeat("ngữ cảnh cũ", 200)),
-		agentcore.Message{
-			Role:    agentcore.RoleAssistant,
-			Content: []agentcore.ContentBlock{agentcore.TextBlock(strings.Repeat("phản hồi cũ", 200))},
-		},
-		agentcore.UserMsg("Tiếp tục viết chương ba, chú ý nối tiếp kết chương hai."),
-		agentcore.Message{
-			Role:    agentcore.RoleAssistant,
-			Content: []agentcore.ContentBlock{agentcore.TextBlock("Nhận lệnh, tôi sẽ sắp xếp lại cảnh hiện tại trước.")},
-		},
+	if err := os.WriteFile(filepath.Join(s.Dir(), "meta", "style_rules.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	out, result, err := strategy.Apply(context.Background(), msgs, msgs, corecontext.Budget{
-		Tokens:    corecontext.EstimateTotal(msgs),
-		Window:    128,
-		Threshold: 32,
-	})
+	text, ok, err := buildWriterRestoreText(s, restoreBudgetTokens)
 	if err != nil {
-		t.Fatalf("Apply: %v", err)
+		t.Fatalf("dữ liệu phụ trợ hỏng không được chặn việc khôi phục ngữ cảnh: %v", err)
 	}
-	if !result.Applied {
-		t.Fatal("expected store summary strategy to apply")
-	}
-	if result.Name != storeSummaryStrategyName {
-		t.Fatalf("unexpected strategy name: %q", result.Name)
-	}
-	if len(out) < 2 {
-		t.Fatalf("expected summary + kept messages, got %d", len(out))
-	}
-	summary, ok := out[0].(corecontext.ContextSummary)
-	if !ok {
-		t.Fatalf("expected ContextSummary, got %T", out[0])
-	}
-	if !strings.Contains(summary.Summary, "Tóm tắt chương gần đây") {
-		t.Fatalf("expected persistent summaries in checkpoint, got %q", summary.Summary)
-	}
-	if !strings.Contains(summary.Summary, "Kế hoạch chương hiện tại") {
-		t.Fatalf("expected chapter plan in checkpoint, got %q", summary.Summary)
-	}
-	if !strings.Contains(summary.Summary, "Phục bút đang hoạt động") {
-		t.Fatalf("expected foreshadow data in checkpoint, got %q", summary.Summary)
-	}
-	if !strings.Contains(summary.Summary, "Vấn đề thẩm định chờ sửa") {
-		t.Fatalf("expected pending review section in checkpoint, got %q", summary.Summary)
-	}
-	if !strings.Contains(summary.Summary, "manh mối kho cần tích áp thêm một nhịp") {
-		t.Fatalf("expected pending review details in checkpoint, got %q", summary.Summary)
-	}
-	if result.Info == nil || result.Info.CompactedCount <= 0 {
-		t.Fatalf("expected compaction info, got %+v", result.Info)
+	if !ok || !strings.Contains(text, "Cảnh báo dữ liệu") || !strings.Contains(text, "style_rules") {
+		t.Fatalf("ngữ cảnh khôi phục phải cho model thấy cảnh báo đọc dữ liệu: %q", text)
 	}
 }
 
@@ -118,7 +74,10 @@ func TestWriterRestorePackRefreshReusesStoreBuilder(t *testing.T) {
 	pack := &WriterRestorePack{}
 	pack.Refresh(s)
 
-	msg, ok := pack.buildMessage(restoreBudgetTokens)
+	msg, ok, err := pack.buildMessage(restoreBudgetTokens)
+	if err != nil {
+		t.Fatalf("buildMessage: %v", err)
+	}
 	if !ok {
 		t.Fatal("expected restore pack message")
 	}
@@ -131,6 +90,10 @@ func TestWriterRestorePackRefreshReusesStoreBuilder(t *testing.T) {
 	}
 	if !strings.Contains(text, "Kế hoạch chương hiện tại") {
 		t.Fatalf("expected chapter plan section, got %q", text)
+	}
+
+	if _, _, err := pack.buildMessage(0); err == nil {
+		t.Fatal("expected an explicit error when the restore pack does not fit")
 	}
 }
 
@@ -225,4 +188,64 @@ func seededWriterStore(t *testing.T) *storepkg.Store {
 		t.Fatalf("SaveReview: %v", err)
 	}
 	return s
+}
+
+func toolGroup(id, name, result string) []agentcore.AgentMessage {
+	return []agentcore.AgentMessage{
+		agentcore.Message{
+			Role:    agentcore.RoleAssistant,
+			Content: []agentcore.ContentBlock{agentcore.ToolCallBlock(agentcore.ToolCall{ID: id, Name: name, Args: []byte(`{}`)})},
+		},
+		agentcore.ToolResultMsg(id, []byte(strconv.Quote(result)), false),
+	}
+}
+
+// Một lần chạy của Writer chỉ có một tin nhắn nhiệm vụ, còn lại toàn là nhóm công cụ: việc nén phải rơi vào bên trong vòng lặp công cụ,
+// bản tóm tắt lấy từ sự thật trong store, văn bản nhiệm vụ đi theo bản tóm tắt, nén lần nữa cũng không được mất.
+func TestStoreSummaryCompactCompactsToolLoop(t *testing.T) {
+	const task = "làm lại chương 3: đoạn kết phải nối tiếp manh mối kho của chương 2\n\nBổ sung: cuối chương để một móc câu"
+	strategy := NewStoreSummaryCompact(StoreSummaryCompactConfig{
+		Store:              seededWriterStore(t),
+		KeepRecentTokens:   600,
+		SummaryTokenBudget: 2000,
+	})
+	msgs := []agentcore.AgentMessage{agentcore.UserMsg(task)}
+	for i := 1; i <= 6; i++ {
+		msgs = append(msgs, toolGroup("t"+strconv.Itoa(i), "read_chapter", strings.Repeat("a", 1600))...)
+	}
+
+	compact := func(in []agentcore.AgentMessage) []agentcore.AgentMessage {
+		out, result, err := strategy.Apply(context.Background(), in, in, corecontext.Budget{
+			Tokens: corecontext.EstimateTotal(in), Window: 4000, Threshold: 1000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.Applied || result.Info == nil || result.Info.CompactedCount <= 0 {
+			t.Fatalf("store summary must apply inside a tool loop, got %+v", result)
+		}
+		summary, ok := out[0].(corecontext.ContextSummary)
+		if !ok || !strings.Contains(summary.Summary, taskHeading+task+"\n\n## ") {
+			t.Fatalf("summary must carry the task section verbatim, got %T", out[0])
+		}
+		for _, want := range []string{"Tóm tắt chương gần đây", "Kế hoạch chương hiện tại", "Phục bút đang hoạt động", "Vấn đề thẩm định chờ sửa", "manh mối kho cần tích áp thêm một nhịp"} {
+			if !strings.Contains(summary.Summary, want) {
+				t.Fatalf("expected %q in store checkpoint", want)
+			}
+		}
+		if next, ok := out[1].(agentcore.Message); !ok || !next.HasToolCalls() {
+			t.Fatalf("kept suffix must start with a tool call, got %T", out[1])
+		}
+		return out
+	}
+
+	first := compact(msgs)
+	if len(first) >= len(msgs) {
+		t.Fatalf("expected compaction, %d -> %d", len(msgs), len(first))
+	}
+	compact(append(first, toolGroup("t7", "read_chapter", strings.Repeat("a", 1600))...))
+
+	// Ở giữa đi qua FullSummary: LLM viết lại tóm tắt theo định dạng WriterSummaryPrompt, nhiệm vụ vẫn nằm ở một mục cố định
+	llmSummary := corecontext.ContextSummary{Summary: taskHeading + task + "\n\n## Tiến độ hiện tại\nchương 3 đang viết"}
+	compact(append([]agentcore.AgentMessage{llmSummary}, msgs[1:]...))
 }

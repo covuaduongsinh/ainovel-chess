@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/voocel/ainovel-cli/assets"
 	"github.com/voocel/ainovel-cli/internal/bootstrap"
 	"github.com/voocel/ainovel-cli/internal/rules"
 )
@@ -41,8 +40,8 @@ func (s *swapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // RunWeb là điều phối tổng thể của điểm vào web: xử lý thiết lập lần đầu (hướng dẫn trong trình duyệt) rồi khởi động bàn làm việc,
-// chặn cho đến khi nhận tín hiệu ngắt hoặc máy chủ thoát. configPath rỗng nghĩa là dùng đường dẫn tìm kiếm mặc định.
-func RunWeb(configPath, version string, opts Options) error {
+// chặn cho đến khi nhận tín hiệu ngắt hoặc máy chủ thoát.
+func RunWeb(version string, opts Options) error {
 	rules.EnsureHomeRulesDir()
 
 	ln, err := listen(opts.Port)
@@ -76,9 +75,9 @@ func RunWeb(configPath, version string, opts Options) error {
 	browserOpened := false
 
 	// Thiết lập lần đầu: hướng dẫn trong trình duyệt, viết cấu hình xong rồi tiếp tục.
-	if bootstrap.NeedsSetup(configPath) {
+	if bootstrap.NeedsSetup() {
 		done := make(chan struct{}, 1)
-		swap.set(recoverMiddleware(newSetupMux(configPath, done)))
+		swap.set(recoverMiddleware(newSetupMux(done)))
 		banner(url, "Thiết lập lần đầu — hãy chọn nhà cung cấp và nhập API key trên trình duyệt.")
 		if opts.Open {
 			openBrowser(url)
@@ -91,17 +90,16 @@ func RunWeb(configPath, version string, opts Options) error {
 		}
 	}
 
-	cfg, err := bootstrap.LoadConfig(configPath)
+	cfg, err := bootstrap.LoadConfig()
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 	cfg.FillDefaults()
-	bundle := assets.Load(cfg.Style)
 
 	// root là thư mục cha chứa các dự án (mặc định "output", cha của output/novel).
 	root := filepath.Dir(cfg.OutputDir)
 
-	sm := newSessionManager(swap, cfg, bundle, version, configPath, root)
+	sm := newSessionManager(swap, cfg, version, root)
 	defer sm.closeCurrent()
 
 	if opts.OutputDir != "" {

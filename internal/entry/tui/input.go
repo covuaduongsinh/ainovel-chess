@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"path/filepath"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -9,7 +8,76 @@ import (
 	"github.com/voocel/ainovel-cli/internal/host"
 )
 
-// renderInputBox render vùng nhập liệu phía dưới.
+const resetForeground = "\x1b[39m"
+
+// highlightCommandToken chỉ tô màu token lệnh đã xác nhận, giữ nguyên các chuỗi ANSI
+// con trỏ, đảo màu và xuống dòng của textarea. Tham số bắt đầu từ ký tự trắng đầu tiên, luôn dùng màu chữ thường.
+func highlightCommandToken(inputView, inputValue, commandToken string) string {
+	if commandToken == "" {
+		return inputView
+	}
+	fields := strings.Fields(inputValue)
+	if len(fields) == 0 || fields[0] != commandToken {
+		return inputView
+	}
+	plain := ansi.Strip(inputView)
+	start := strings.Index(plain, commandToken)
+	if start < 0 {
+		return inputView
+	}
+	return highlightANSIByteRange(inputView, start, start+len(commandToken))
+}
+
+// highlightANSIByteRange phủ màu chữ lên khoảng byte tính sau khi bóc ANSI. Trong khoảng nếu gặp
+// SGR riêng của textarea (như con trỏ đảo màu) thì phát lại màu nhấn ngay sau đó; kết thúc khoảng chỉ đặt lại
+// màu chữ, không xóa các thuộc tính terminal khác của con trỏ.
+func highlightANSIByteRange(value string, start, end int) string {
+	if start < 0 || end <= start {
+		return value
+	}
+	marker := lipgloss.NewStyle().Foreground(colorAccent).Render("x")
+	markerAt := strings.IndexByte(marker, 'x')
+	if markerAt <= 0 {
+		return value
+	}
+	accent := marker[:markerAt]
+
+	var out strings.Builder
+	out.Grow(len(value) + len(accent)*2 + len(resetForeground))
+	plainPos := 0
+	active := false
+	var state byte
+	for len(value) > 0 {
+		sequence, _, size, nextState := ansi.DecodeSequence(value, state, nil)
+		state = nextState
+		plain := ansi.Strip(sequence)
+		if plain == "" {
+			out.WriteString(sequence)
+			if active {
+				out.WriteString(accent)
+			}
+			value = value[size:]
+			continue
+		}
+		if !active && plainPos == start {
+			out.WriteString(accent)
+			active = true
+		}
+		out.WriteString(sequence)
+		value = value[size:]
+		plainPos += len(plain)
+		if active && plainPos >= end {
+			out.WriteString(resetForeground)
+			active = false
+		}
+	}
+	if active {
+		out.WriteString(resetForeground)
+	}
+	return out.String()
+}
+
+// renderInputBox render vùng nhập liệu phía dưới: ô nhập, dòng gợi ý phím tắt, thanh trạng thái sử dụng dưới cùng.
 // Ô nhập chỉ phụ trách nhập liệu và gợi ý, không mang thanh chế độ khởi động.
 func renderInputBox(inputView, hints string, snap host.UISnapshot, outputDir string, width int) string {
 	innerW := width - 4 // border + padding
@@ -21,9 +89,8 @@ func renderInputBox(inputView, hints string, snap host.UISnapshot, outputDir str
 	prompt := lipgloss.NewStyle().Foreground(colorAccent).Bold(true).Render("❯ ")
 	inputLine := prompt + inputView
 
-	// Dòng gợi ý: phím tắt bên trái, tiến trình bên phải
-	info := buildRightInfo(snap, outputDir)
-	line2 := joinInlineSides(hints, info, innerW)
+	// Dòng gợi ý: phím tắt chiếm trọn một dòng — thông tin chạy như model/chi phí chuyển xuống thanh trạng thái dưới cùng, không chen bên phải cắt lẫn nhau.
+	line2 := fitInlineLine(hints, innerW)
 
 	// Vùng nhập (một hộp duy nhất, tránh xuất hiện hai ô nhập về mặt thị giác)
 	inputStyle := lipgloss.NewStyle().
@@ -39,57 +106,10 @@ func renderInputBox(inputView, hints string, snap host.UISnapshot, outputDir str
 		Padding(0, 2)
 	hintBlock := hintStyle.Render(line2)
 
-	return inputBlock + "\n" + hintBlock + "\n"
-}
+	// Thanh trạng thái dùng dòng trống cuối vốn có của vùng nhập: chiều cao cả khối không đổi, layoutHeights không cần chỉnh.
+	statusBlock := hintStyle.Render(renderStatusBar(snap, outputDir, innerW))
 
-// buildRightInfo tạo thông tin bên phải: provider · model(cửa sổ) · chi phí · thư mục.
-// Thông tin tiến trình chương/số từ do panel "tổng quan" bên trái đảm nhiệm, không lặp lại ở đây.
-func buildRightInfo(snap host.UISnapshot, outputDir string) string {
-	var parts []string
-
-	if snap.Provider != "" {
-		parts = append(parts, snap.Provider)
-	}
-	if snap.ModelName != "" {
-		if suffix := modelInfoSuffix(snap); suffix != "" {
-			parts = append(parts, snap.ModelName+"("+suffix+")")
-		} else {
-			parts = append(parts, snap.ModelName)
-		}
-	}
-	if cost := formatCostUSD(snap.TotalCostUSD); cost != "" {
-		parts = append(parts, cost)
-	}
-	if outputDir != "" {
-		parts = append(parts, "./"+filepath.Base(outputDir))
-	}
-
-	if len(parts) == 0 {
-		return lipgloss.NewStyle().Foreground(colorDim).Render("READY")
-	}
-	return lipgloss.NewStyle().Foreground(colorDim).Render(strings.Join(parts, " · "))
-}
-
-func modelInfoSuffix(snap host.UISnapshot) string {
-	var parts []string
-	if w := formatContextWindow(snap.ModelContextWindow); w != "" {
-		parts = append(parts, w)
-	}
-	if t := formatThinkingLevel(snap.ThinkingLevel); t != "" {
-		parts = append(parts, t)
-	}
-	return strings.Join(parts, ",")
-}
-
-func formatThinkingLevel(level string) string {
-	switch strings.ToLower(strings.TrimSpace(level)) {
-	case "":
-		return "auto"
-	case "medium":
-		return "med"
-	default:
-		return strings.ToLower(strings.TrimSpace(level))
-	}
+	return inputBlock + "\n" + hintBlock + "\n" + statusBlock
 }
 
 func joinInlineSides(left, right string, width int) string {

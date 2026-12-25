@@ -4,7 +4,6 @@ import (
 	"time"
 
 	"github.com/voocel/ainovel-cli/internal/host"
-	"github.com/voocel/ainovel-cli/internal/tools"
 )
 
 // sseMessage là phong bì thống nhất mà máy chủ đẩy cho trình duyệt qua SSE.
@@ -20,7 +19,6 @@ const (
 	msgStream   = "stream"   // một đoạn văn bản AI đang viết (streamDTO)
 	msgSnapshot = "snapshot" // UISnapshot toàn phần
 	msgDone     = "done"     // một lần run kết thúc
-	msgAskUser  = "ask_user" // câu hỏi có cấu trúc chờ trả lời
 	msgCoCreate = "cocreate" // cộng tác stream
 	msgProgress = "progress" // tiến trình nhập / phỏng tác
 	msgCommand  = "command"  // kết quả xuất / báo cáo chẩn đoán / lỗi lệnh
@@ -70,12 +68,6 @@ type streamDTO struct {
 	Clear bool   `json:"clear"`
 }
 
-// askUserDTO là một tập câu hỏi chờ trả lời, id dùng để điền lại.
-type askUserDTO struct {
-	ID        string           `json:"id"`
-	Questions []tools.Question `json:"questions"`
-}
-
 // ── Thân yêu cầu (trình duyệt → máy chủ) ──
 
 type startRequest struct {
@@ -96,12 +88,6 @@ type textRequest struct {
 	Text string `json:"text"`
 }
 
-type answerRequest struct {
-	ID      string            `json:"id"`
-	Answers map[string]string `json:"answers"`
-	Notes   map[string]string `json:"notes"`
-}
-
 type modelRequest struct {
 	Role     string `json:"role"`
 	Provider string `json:"provider"`
@@ -120,9 +106,22 @@ type exportRequest struct {
 	Overwrite bool   `json:"overwrite"`
 }
 
+// importRequest mirror các cờ của lệnh /import trên TUI. Path rỗng = tiếp tục lần nhập dở.
 type importRequest struct {
-	Path string `json:"path"`
-	From int    `json:"from"`
+	Path               string `json:"path"`
+	AutoConfirm        bool   `json:"autoConfirm"`        // --yes
+	StoryResolution    string `json:"storyResolution"`    // --story=open|closed
+	ContinueAfter      bool   `json:"continueAfter"`      // --continue
+	Guidance           string `json:"guidance"`           // --guide
+	AcceptSegmentation bool   `json:"acceptSegmentation"` // phím y sau khi xem cách tách
+}
+
+type advanceRequest struct {
+	Action string `json:"action"` // review_on | review_off | next
+}
+
+type syncRequest struct {
+	CheckOnly bool `json:"checkOnly"`
 }
 
 type cocreateOpenRequest struct {

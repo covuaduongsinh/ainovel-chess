@@ -11,9 +11,9 @@ import (
 // renderTopBar render thanh trạng thái phía trên.
 // Bên trái: provider/model, giữa: tên sách, bên phải: viên trạng thái.
 func renderTopBar(snap host.UISnapshot, width int, spinnerFrame, version string) string {
-	novelName := snap.NovelName
-	if novelName == "" {
-		novelName = "Chưa đặt tên sách"
+	bookTitle := snap.BookTitle
+	if bookTitle == "" {
+		bookTitle = "Chưa đặt tên sách"
 	}
 
 	var infoParts []string
@@ -62,7 +62,7 @@ func renderTopBar(snap host.UISnapshot, width int, spinnerFrame, version string)
 	}
 
 	innerW := max(12, width-2)
-	titleText := truncate(novelName, max(8, innerW/3))
+	titleText := truncate(bookTitle, max(8, innerW/3))
 	centerW := max(16, lipgloss.Width(titleText)+6)
 	if centerW > innerW-24 {
 		centerW = max(8, innerW-24)
@@ -112,15 +112,8 @@ func renderStatePanel(vp viewport.Model, width, height int, focused bool) string
 		MaxHeight(height).
 		Border(baseBorder, false, true, false, false).
 		BorderForeground(borderColor).
-		Padding(1, 1)
+		Padding(1, 1, 0, 1)
 	return style.Render(vp.View())
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 // renderDetailPanel render panel chi tiết có thể cuộn bên phải.
@@ -141,7 +134,7 @@ func renderDetailPanel(vp viewport.Model, width, height int, focused bool) strin
 }
 
 // renderWelcome render màn hình đầu của trạng thái mới.
-func renderWelcome(width, height int, errMsg string, mode startupMode) string {
+func renderWelcome(width, height int, errMsg string, mode startupMode, importHint, updateHint string) string {
 	// Tiêu đề ngắn gọn
 	title := lipgloss.NewStyle().
 		Foreground(colorAccent).
@@ -220,6 +213,21 @@ func renderWelcome(width, height int, errMsg string, mode startupMode) string {
 	b.WriteString(prompt)
 	b.WriteString("\n\n")
 	b.WriteString(exBlock)
+	b.WriteString("\n\n")
+	if importHint != "" {
+		// Sách này dừng giữa chừng khi nhập: nhắc nổi bật lối khôi phục, thay cho gợi ý nhập thông thường.
+		b.WriteString(lipgloss.NewStyle().Foreground(colorAccent2).Bold(true).
+			Render("! " + importHint))
+	} else {
+		b.WriteString(lipgloss.NewStyle().Foreground(colorDim).
+			Render("Đã có thiết lập/đại cương? /start <đường dẫn tệp> tạo sách mới · Đã có bản thảo tiểu thuyết? /import <đường dẫn tệp> nhập để viết tiếp"))
+	}
+	if updateHint != "" {
+		// Kiểm tra phiên bản lúc khởi động thấy bản mới: thêm một dòng cùng kiểu nhấn mạnh như importHint.
+		b.WriteString("\n")
+		b.WriteString(lipgloss.NewStyle().Foreground(colorAccent2).Bold(true).
+			Render("! " + updateHint))
+	}
 	b.WriteString("\n\n")
 	b.WriteString(lipgloss.NewStyle().Foreground(colorDim).Italic(true).
 		Render("Tab chuyển chế độ · Bắt đầu nhanh: Enter sáng tác ngay · Cộng tác lập kế hoạch: Enter vào hội thoại"))

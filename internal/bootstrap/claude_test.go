@@ -56,7 +56,7 @@ func TestClaudeModelCatalogUsesDashIDs(t *testing.T) {
 	}
 }
 
-// Preset cân bằng phải phủ đủ 4 vai đã biết, mỗi model nằm trong danh mục và effort hợp lệ.
+// Preset cân bằng phải phủ đủ các vai sáng tác đã biết, mỗi model nằm trong danh mục và effort hợp lệ.
 func TestBalancedClaudeRolesCoverKnownRoles(t *testing.T) {
 	inCatalog := make(map[string]bool, len(ClaudeModelCatalog))
 	for _, id := range ClaudeModelCatalog {
@@ -78,7 +78,7 @@ func TestBalancedClaudeRolesCoverKnownRoles(t *testing.T) {
 		seen[p.Role] = true
 	}
 	for role := range knownRoles {
-		if !seen[role] {
+		if !seen[role] && !strings.HasPrefix(role, "import_") {
 			t.Errorf("preset cân bằng thiếu vai %q", role)
 		}
 	}
@@ -115,7 +115,7 @@ func TestClaudePresets(t *testing.T) {
 			seen[r.Role] = true
 		}
 		for role := range knownRoles {
-			if !seen[role] {
+			if !seen[role] && !strings.HasPrefix(role, "import_") {
 				t.Errorf("preset %q thiếu vai %q", p.Key, role)
 			}
 		}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/voocel/ainovel-cli/internal/domain"
+	"github.com/voocel/ainovel-cli/internal/utils"
 )
 
 // InvalidPendingRewrites phát hiện hàng đợi viết lại chứa các chương chưa hoàn thành.
@@ -64,7 +65,7 @@ func RewritePendingPressure(snap *Snapshot) []Finding {
 		Title:      fmt.Sprintf("Chương chờ viết lại: [%s]", chapters),
 		Evidence:   fmt.Sprintf("flow=%s, pending_rewrites=[%s]", p.Flow, chapters),
 		Suggestion: "Kiểm tra tiêu chí thẩm định của Editor có quá nghiêm không, hoặc prompt viết lại của Writer có hiệu quả không. " +
-			"Nếu cần ngắt thủ công, hãy gửi lệnh can thiệp trong ô nhập liệu.",
+			"Khi việc làm lại một chương thất bại liên tục, engine sẽ tự rút chương đó khỏi hàng đợi và tiếp tục sáng tác phần sau, không cần dọn thủ công.",
 	}}
 }
 
@@ -84,8 +85,8 @@ func OrphanedSteer(snap *Snapshot) []Finding {
 		AutoLevel:  AutoSafe,
 		Target:     "runtime.recovery",
 		Title:      "Có lệnh chuyển hướng chưa được tiêu thụ",
-		Evidence:   fmt.Sprintf("pending_steer=%q, flow=%s", truncStr(snap.RunMeta.PendingSteer, 60), flowStr(snap.Progress)),
-		Suggestion: "Lệnh steer này đã được lưu trữ bền vững nhưng chưa được Coordinator tiêu thụ. Kiểm tra logic khôi phục ngắt quãng, hoặc ghi đè bằng cách gửi lại.",
+		Evidence:   fmt.Sprintf("pending_steer=%q, flow=%s", utils.TruncateRunes(snap.RunMeta.PendingSteer, 60), flowStr(snap.Progress)),
+		Suggestion: "Lệnh steer này đã được lưu trữ bền vững nhưng chưa được luồng phán quyết can thiệp tiêu thụ. Kiểm tra logic khôi phục ngắt quãng, hoặc ghi đè bằng cách gửi lại.",
 	}}
 }
 
@@ -149,14 +150,6 @@ func flowStr(p *domain.Progress) string {
 		return "<nil>"
 	}
 	return string(p.Flow)
-}
-
-func truncStr(s string, max int) string {
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	return string(r[:max-3]) + "..."
 }
 
 func intsToStr(nums []int) string {

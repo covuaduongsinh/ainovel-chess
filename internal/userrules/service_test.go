@@ -1,8 +1,11 @@
 package userrules
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"github.com/voocel/agentcore"
 	"github.com/voocel/ainovel-cli/internal/rules"
 	"github.com/voocel/ainovel-cli/internal/store"
 )
@@ -26,8 +29,8 @@ func TestService_Build_DegradesButPersists(t *testing.T) {
 		t.Fatalf("không có mô hình nên giáng cấp, status=%q", snap.Status)
 	}
 	// system_defaults luôn đảm bảo đường đáy cơ học.
-	if snap.Structured.ChapterWords == nil || snap.Structured.ChapterWords.Min != 3000 {
-		t.Fatalf("nên giữ đường đáy số chữ system_defaults, got %+v", snap.Structured.ChapterWords)
+	if len(snap.Structured.FatigueWords) == 0 || len(snap.Structured.ForbiddenPhrases) == 0 {
+		t.Fatalf("nên giữ đường đáy cơ học system_defaults, got %+v", snap.Structured)
 	}
 	// startup prompt giáng cấp thành raw preferences, văn bản gốc không mất.
 	if snap.Preferences == "" {
@@ -44,7 +47,7 @@ func TestService_Build_DegradesButPersists(t *testing.T) {
 	}
 }
 
-func TestService_GetOrBuild_LazyForOldBook(t *testing.T) {
+func TestService_GetOrBuildInitializesMissingSnapshot(t *testing.T) {
 	svc, st := newDegradedService(t)
 
 	if cur, _ := st.UserRules.Load(); cur != nil {
@@ -54,8 +57,8 @@ func TestService_GetOrBuild_LazyForOldBook(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOrBuild không nên báo lỗi: %v", err)
 	}
-	if snap.Structured.ChapterWords == nil {
-		t.Fatal("tạo lười biếng nên chứa system_defaults")
+	if len(snap.Structured.FatigueWords) == 0 {
+		t.Fatal("khởi tạo lười biếng nên chứa system_defaults")
 	}
 	if cur, _ := st.UserRules.Load(); cur == nil {
 		t.Fatal("GetOrBuild nên đồng thời lưu xuống đĩa")
@@ -87,5 +90,49 @@ func TestService_AddRuntimeRule_PersistsAndReturnsCandidate(t *testing.T) {
 	}
 	if reloaded.Status != rules.StatusDegraded {
 		t.Fatalf("chứa nguồn giáng cấp, status nên là degraded, got %q", reloaded.Status)
+	}
+}
+
+// alwaysRetryableModel luôn trả lỗi retryable: llmretry sẽ lùi dần rồi thử lại mãi,
+// chỉ context mới kết thúc được — đúng dạng treo của issue #125.
+type alwaysRetryableModel struct{ scriptedModel }
+
+func (m *alwaysRetryableModel) Generate(context.Context, []agentcore.Message, []agentcore.ToolSpec, ...agentcore.CallOption) (*agentcore.LLMResponse, error) {
+	m.calls++
+	return nil, retryableTestError{}
+}
+
+// Hồi quy issue #125: khi provider liên tục bị giới hạn tốc độ/không khả dụng, Build phải được context kết thúc và giáng cấp,
+// không được thử lại vô hạn làm treo luồng mở sách.
+func TestService_BuildStopsAtContextDeadline(t *testing.T) {
+	st := store.NewStore(t.TempDir())
+	svc := NewService(st, &alwaysRetryableModel{}, rules.LoadOptions{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	type result struct {
+		snap *rules.Snapshot
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		snap, err := svc.Build(ctx, "mỗi chương 1200 chữ, nhân vật chính bình tĩnh kiềm chế")
+		done <- result{snap, err}
+	}()
+
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("quá thời gian phải giáng cấp chứ không chặn mở sách: %v", got.err)
+		}
+		if got.snap.Status != rules.StatusDegraded {
+			t.Fatalf("chuẩn hóa quá thời gian phải giáng cấp, status=%q", got.snap.Status)
+		}
+		if got.snap.Preferences == "" {
+			t.Fatal("giáng cấp phải giữ nguyên văn prompt khởi động")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Build không bị context ràng buộc, đã treo (issue #125)")
 	}
 }

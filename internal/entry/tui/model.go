@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -12,7 +11,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/voocel/ainovel-cli/internal/host"
-	"github.com/voocel/ainovel-cli/internal/tools"
 	"github.com/voocel/ainovel-cli/internal/utils"
 )
 
@@ -46,73 +44,78 @@ const (
 // spinnerFrames là chuỗi frame spinner dùng chung cho thanh trên / hoạt động stream (bubbles.Spinner.MiniDot).
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// toolSpinnerFrames là chuỗi frame spinner chuyên dụng cho dòng "đang tiến hành" trong luồng sự kiện (bubbles.Spinner.Dot).
+// eventSpinnerFrames là chuỗi frame spinner chuyên dụng cho dòng "đang tiến hành" trong luồng sự kiện (bubbles.Spinner.Dot).
 // 7 điểm + 1 khoảng trống xoay theo chiều kim đồng hồ trên lưới 3×3, nhìn như vòng tải hoàn chỉnh.
 // Dùng chỉ số frame độc lập + tick nhanh hơn, không ảnh hưởng nhịp điệu thanh trên và animation sao.
-var toolSpinnerFrames = []string{"⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"}
+var eventSpinnerFrames = []string{"⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"}
 
 // Model là trạng thái cấp cao nhất của TUI.
 type Model struct {
-	runtime        *host.Host
-	askBridge      *askUserBridge
-	askState       *askUserState
-	cocreate       *cocreateState
-	help           *helpState
-	modelSwitch    *modelSwitchState
-	report         *reportState
-	version        string
-	importer       *importState
-	importSeq      int
-	videoer        *videoState
-	videoSeq       int
-	audiobooker    *audiobookState
-	audiobookSeq   int
-	comicer        *comicState
-	comicSeq       int
-	simulator      *simulationState
-	simSeq         int
-	compItems      []commandPaletteItem
-	compIdx        int
-	compActive     bool
-	snapshot       host.UISnapshot
-	events         []host.Event
-	eventIndex     map[string]int   // event.ID → chỉ số m.events; sự kiện dạng gọi đến thì cập nhật tại chỗ
-	viewport       viewport.Model   // viewport luồng sự kiện
-	streamVP       viewport.Model   // viewport đầu ra stream
-	detailVP       viewport.Model   // viewport chi tiết bên phải
-	stateVP        viewport.Model   // viewport thanh bên trạng thái bên trái (có thể cuộn)
-	streamBuf      *strings.Builder // bộ đệm tích lũy văn bản stream
-	streamRounds   []string
-	textarea       textarea.Model
-	width          int
-	height         int
-	autoScroll     bool
-	streamScroll   bool      // panel stream tự động theo dõi
-	streamDirty    bool      // streamRounds có delta chưa được làm mới; được streamFlushTick hợp nhất 60fps
-	lastKeyAt      time.Time // thời gian bấm phím không phải Enter lần cuối; throttle KeyEnter tránh \n trong paste kích hoạt submit nhầm
-	inputHistory   []string  // lịch sử nhập đã gửi (loại trùng: không trùng liền kề)
-	historyIdx     int       // chỉ số duyệt hiện tại; == len(inputHistory) nghĩa là "chưa duyệt, đang chỉnh sửa nháp"
-	historyDraft   string    // nháp lưu trước khi vào duyệt lịch sử, khôi phục khi về cuối
-	focusPane      focusPane
-	hoverPane      focusPane
-	hoverActive    bool
-	mode           appMode
-	starting       bool // UI đã vào bàn làm việc, Host đang thực hiện khởi tạo startup
-	startupMode    startupMode
-	cocreateSeq    int
-	reportSeq      int
-	err            error
-	spinnerIdx     int
-	toolSpinnerIdx int  // chỉ số frame độc lập của dòng đang tiến hành trong luồng sự kiện (150ms tick, không ảnh hưởng thanh trên/sao)
-	cursorIdx      int  // chỉ số frame con trỏ stream (tick độc lập)
-	streamRound    int  // đếm lượt đầu ra stream
-	quitPending    bool // xác nhận thoát bằng Ctrl+C hai lần
-	abortPending   bool // tạm dừng thủ công đang chờ Done về
-	mouseOff       bool // true = đã tắt báo cáo chuột, cho phép người dùng kéo chọn sao chép tự nhiên; bật lại khi chuyển tiếp
+	runtime            *host.Host
+	cocreate           *cocreateState
+	help               *helpState
+	modelSwitch        *modelSwitchState
+	modelConfig        *modelConfigState
+	report             *reportState
+	version            string
+	importer           *importState
+	importSeq          int
+	videoer            *videoState
+	videoSeq           int
+	audiobooker        *audiobookState
+	audiobookSeq       int
+	comicer            *comicState
+	comicSeq           int
+	simulator          *simulationState
+	simSeq             int
+	compItems          []commandPaletteItem
+	compIdx            int
+	compActive         bool
+	commandToken       string // token lệnh hiện đã đăng ký; chỉ tô màu đoạn này, không nhuộm tham số
+	snapshot           host.UISnapshot
+	events             []host.Event
+	eventIndex         map[string]int   // event.ID → chỉ số m.events; sự kiện dạng gọi đến thì cập nhật tại chỗ
+	viewport           viewport.Model   // viewport luồng sự kiện
+	streamVP           viewport.Model   // viewport đầu ra stream
+	detailVP           viewport.Model   // viewport chi tiết bên phải
+	stateVP            viewport.Model   // viewport thanh bên trạng thái bên trái (có thể cuộn)
+	streamBuf          *strings.Builder // bộ đệm tích lũy văn bản stream
+	streamRounds       []string
+	textarea           textarea.Model
+	width              int
+	height             int
+	autoScroll         bool
+	streamScroll       bool      // panel stream tự động theo dõi
+	streamDirty        bool      // streamRounds có delta chưa được làm mới
+	flushPending       bool      // đã lên lịch một lần làm mới stream, tránh mỗi delta khởi động lại timer
+	lastKeyAt          time.Time // thời gian bấm phím không phải Enter lần cuối; throttle KeyEnter tránh \n trong paste kích hoạt submit nhầm
+	inputHistory       []string  // lịch sử nhập đã gửi (loại trùng: không trùng liền kề)
+	historyIdx         int       // chỉ số duyệt hiện tại; == len(inputHistory) nghĩa là "chưa duyệt, đang chỉnh sửa nháp"
+	historyDraft       string    // nháp lưu trước khi vào duyệt lịch sử, khôi phục khi về cuối
+	focusPane          focusPane
+	hoverPane          focusPane
+	hoverActive        bool
+	mode               appMode
+	starting           bool // UI đã vào bàn làm việc, Host đang thực hiện khởi tạo startup
+	startupMode        startupMode
+	importHint         string // gợi ý phát hiện có lần nhập chưa hoàn tất lúc khởi động (hiện ở trang chào; xóa sau khi bắt đầu nhập)
+	updateHint         string // gợi ý phiên bản mới do kiểm tra lúc khởi động phát hiện (hiện ở trang chào và luồng sự kiện)
+	disableUpdateCheck bool   // cấu hình tắt kiểm tra phiên bản lúc khởi động (bootstrap.Config.DisableUpdateCheck)
+	cocreateSeq        int
+	reportSeq          int
+	err                error
+	spinnerIdx         int
+	eventSpinnerIdx    int  // chỉ số frame độc lập của dòng đang tiến hành trong luồng sự kiện (150ms tick, không ảnh hưởng thanh trên/sao)
+	eventSpinnerActive bool // timer animation sự kiện đã chạy; tự dừng khi không còn sự kiện đang chạy
+	cursorIdx          int  // chỉ số frame con trỏ stream (tiến theo animation chính)
+	streamRound        int  // đếm lượt đầu ra stream
+	quitPending        bool // xác nhận thoát bằng Ctrl+C hai lần
+	abortPending       bool // tạm dừng thủ công đang chờ Done về
+	mouseOff           bool // true = đã tắt báo cáo chuột, cho phép người dùng kéo chọn sao chép tự nhiên; bật lại khi chuyển tiếp
 }
 
 // NewModel tạo TUI Model.
-func NewModel(rt *host.Host, bridge *askUserBridge, version string) Model {
+func NewModel(rt *host.Host, version string) Model {
 	ta := textarea.New()
 	ta.Placeholder = placeholderForNewMode(startupModeQuick)
 	ta.CharLimit = 5000
@@ -139,14 +142,21 @@ func NewModel(rt *host.Host, bridge *askUserBridge, version string) Model {
 	stvp := viewport.New(32, 20)
 	stvp.SetContent("")
 
+	// Lúc khởi động kiểm tra một lần xem có lần nhập chưa hoàn tất không (LoadState tính lại digest sản phẩm, không nằm trong vòng poll snapshot);
+	// nếu không chủ động báo cho sách dở dang, người dùng chỉ phát hiện khi việc sáng tác bị cổng chặn (RFC §18.2).
+	importHint := ""
+	if rt != nil {
+		importHint = rt.ImportResumeHint()
+	}
+
 	return Model{
 		runtime:      rt,
-		askBridge:    bridge,
 		version:      strings.TrimSpace(version),
 		autoScroll:   true,
 		streamScroll: true,
 		mode:         modeNew,
 		startupMode:  startupModeQuick,
+		importHint:   importHint,
 		textarea:     ta,
 		viewport:     vp,
 		streamVP:     svp,
@@ -158,19 +168,20 @@ func NewModel(rt *host.Host, bridge *askUserBridge, version string) Model {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(
+	cmds := []tea.Cmd{
 		textarea.Blink,
 		listenEvents(m.runtime),
-		listenAskUser(m.askBridge),
 		listenDone(m.runtime),
 		listenStream(m.runtime),
 		tickSnapshot(m.runtime),
 		bootstrapRuntime(m.runtime),
 		tickSpinner(),
-		tickToolSpinner(),
-		tickCursor(),
-		tickStreamFlush(),
-	)
+	}
+	// Kiểm tra phiên bản lúc khởi động: chạy nền một lần; lỗi chỉ ghi log, có phiên bản mới mới hiện nhắc.
+	if !m.disableUpdateCheck {
+		cmds = append(cmds, checkForUpdate(m.version))
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) paneAtMouse(x, y int) (focusPane, bool) {
@@ -216,7 +227,7 @@ func (m *Model) paneHighlighted(pane focusPane) bool {
 }
 
 // hasRunningEvent kiểm tra có tồn tại sự kiện dạng gọi chưa hoàn thành (spinner vẫn đang quay) không.
-// toolSpinnerTick dùng điều này để quyết định có đáng tái render không: khi không có sự kiện running, frame spinner không ảnh hưởng đầu ra,
+// tickEventSpinner dùng điều này để quyết định có đáng tái render không: khi không có sự kiện running, frame spinner không ảnh hưởng đầu ra,
 // toàn bộ refreshEventViewport là công việc vô ích xác định.
 func (m *Model) hasRunningEvent() bool {
 	for i := range m.events {
@@ -241,7 +252,7 @@ func (m *Model) flushStreamIfDirty() bool {
 // refreshEventViewport tái render nội dung luồng sự kiện và cập nhật viewport.
 func (m *Model) refreshEventViewport() {
 	centerW := m.eventFlowWidth()
-	content := renderEventContent(m.events, centerW, m.toolSpinnerIdx)
+	content := renderEventContent(m.events, centerW, m.eventSpinnerIdx)
 	snap := m.snapshot
 	if m.starting {
 		snap.IsRunning = true
@@ -299,7 +310,11 @@ func (m *Model) updateViewportSize() {
 	m.detailVP.Height = bodyH
 	leftW := m.sidebarWidth()
 	m.stateVP.Width = max(1, leftW-2)
-	m.stateVP.Height = max(1, bodyH-2) // -2 cho khoảng trống trên dưới của Padding(1,1) thanh trạng thái
+	m.stateVP.Height = max(1, bodyH-1) // -1 cho khoảng trống phía trên, dòng dưới cùng hiển thị thẳng nội dung
+	// Khi chiều cao hoặc nội dung ngắn lại, hai cột trái phải cuộn tự do có thể dừng ở offset vượt giới hạn
+	// (SetContent của bubbles chỉ chặn vượt dòng cuối), viewport sẽ lấp đáy bằng dòng trống. SetYOffset tự kẹp.
+	m.stateVP.SetYOffset(m.stateVP.YOffset)
+	m.detailVP.SetYOffset(m.detailVP.YOffset)
 }
 
 // splitHeights tính phân bổ chiều cao cho luồng sự kiện và đầu ra stream.
@@ -407,6 +422,7 @@ func (m *Model) tryHistoryUp() bool {
 	m.historyIdx--
 	m.textarea.SetValue(m.inputHistory[m.historyIdx])
 	m.textarea.CursorEnd()
+	m.syncCommandInputHighlight()
 	m.refitTextareaHeight()
 	return true
 }
@@ -424,6 +440,7 @@ func (m *Model) tryHistoryDown() bool {
 		m.textarea.SetValue(m.inputHistory[m.historyIdx])
 	}
 	m.textarea.CursorEnd()
+	m.syncCommandInputHighlight()
 	m.refitTextareaHeight()
 	return true
 }
@@ -554,14 +571,22 @@ func (m *Model) syncRuntimePlaceholder() {
 	}
 	switch m.snapshot.RuntimeState {
 	case "completed":
-		m.textarea.Placeholder = "Sáng tác đã hoàn thành"
+		m.textarea.Placeholder = donePlaceholder
 	case "pausing":
 		m.textarea.Placeholder = "Đang tạm dừng sáng tác..."
 	case "paused":
-		m.textarea.Placeholder = "Sáng tác đã tạm dừng, nhập bất kỳ nội dung để tiếp tục sáng tác"
+		if m.snapshot.AdvanceMode == "review" && m.snapshot.Phase == "writing" {
+			m.textarea.Placeholder = "Đang chờ duyệt từng chương: nhập ý kiến sửa, hoặc /next để cho viết chương tiếp"
+		} else {
+			m.textarea.Placeholder = "Sáng tác đã tạm dừng, nhập bất kỳ nội dung để tiếp tục sáng tác"
+		}
 	default:
 		if !m.snapshot.IsRunning {
-			m.textarea.Placeholder = "Chạy bị gián đoạn, nhập bất kỳ nội dung để khôi phục sáng tác"
+			if m.snapshot.AdvanceMode == "review" && m.snapshot.Phase == "writing" {
+				m.textarea.Placeholder = "Đang chờ duyệt từng chương: nhập ý kiến sửa, hoặc /next để cho viết chương tiếp"
+			} else {
+				m.textarea.Placeholder = "Chạy bị gián đoạn, nhập bất kỳ nội dung để khôi phục sáng tác"
+			}
 		} else {
 			m.textarea.Placeholder = defaultSteerPlaceholder()
 		}
@@ -569,8 +594,9 @@ func (m *Model) syncRuntimePlaceholder() {
 }
 
 func (m *Model) renderBottomBar() string {
+	inputView := highlightCommandToken(m.textarea.View(), m.textarea.Value(), m.commandToken)
 	inputBox := renderInputBox(
-		m.textarea.View(),
+		inputView,
 		m.inputHints(),
 		m.snapshot,
 		m.outputDir(),
@@ -606,9 +632,6 @@ func (m Model) View() string {
 			AlignVertical(lipgloss.Center).
 			Render("Chiều rộng terminal không đủ, vui lòng mở rộng tối thiểu 100 cột")
 	}
-	if m.askState != nil {
-		return renderAskUserModal(m.width, m.height, m.askState)
-	}
 	if m.cocreate != nil {
 		return renderCoCreateModal(m.width, m.height, m.cocreate, errorText(m.err), m.textarea.View(), m.spinnerIdx, m.quitPending)
 	}
@@ -619,7 +642,8 @@ func (m Model) View() string {
 		return renderReportModal(m.width, m.height, m.report)
 	}
 	if m.importer != nil {
-		return renderImportModal(m.width, m.height, m.importer)
+		// Việc nhập không phụ thuộc trạng thái chạy của Engine, lấy frame animation thẳng từ spinnerIdx (currentSpinnerFrame trả rỗng khi engine dừng).
+		return renderImportModal(m.width, m.height, m.importer, m.spinnerIdx)
 	}
 	if m.videoer != nil {
 		return renderVideoModal(m.width, m.height, m.videoer)
@@ -644,7 +668,7 @@ func (m Model) View() string {
 		if m.err != nil {
 			errMsg = m.err.Error()
 		}
-		body = renderWelcome(m.width, bodyH, errMsg, m.startupMode)
+		body = renderWelcome(m.width, bodyH, errMsg, m.startupMode, m.importHint, m.updateHint)
 	} else {
 		leftW := m.sidebarWidth()
 		rightW := m.detailWidth()
@@ -675,8 +699,10 @@ func (m Model) View() string {
 	if m.modelSwitch != nil {
 		commandBar := renderModelSwitchBar(m.width, m.modelSwitch)
 		view = overlayAboveInput(view, commandBar, inputH)
+	} else if m.modelConfig != nil {
+		view = overlayAboveInput(view, renderModelConfigModal(m.width, m.modelConfig), inputH)
 	} else if m.compActive {
-		commandBar := renderCommandPalette(m.width, m.compItems, m.compIdx)
+		commandBar := renderCommandPalette(m.width, m.commandPaletteItems(), m.compIdx)
 		view = overlayAboveInput(view, commandBar, inputH)
 	}
 	return view
@@ -770,13 +796,13 @@ func (m Model) handleCoCreateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(resumeFromCoCreate(m.runtime, draft), m.textarea.Focus())
 		}
 		// Cộng tác khởi động lạnh: bắt đầu sáng tác bằng chỉ thị sáng tác đã được sắp xếp.
-		plan, err := state.buildPlan()
+		prompt, err := state.buildPrompt()
 		if err != nil {
 			m.err = err
 			return m, nil
 		}
-		cmd := m.enterStarting(plan.RawPrompt)
-		return m, tea.Batch(startRuntime(m.runtime, plan), cmd)
+		cmd := m.enterStarting(prompt)
+		return m, tea.Batch(startRuntime(m.runtime, prompt), cmd)
 	case tea.KeyEnter:
 		// Alt+Enter → xuống dòng chủ động, để textarea.Update tiếp quản (KeyMap.InsertNewline đã ràng buộc phím này)
 		if msg.Alt {
@@ -787,6 +813,7 @@ func (m Model) handleCoCreateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// dẫn đến "abc\ndef" bị nuốt thành "abcdef", không nhất quán với ngữ nghĩa đường base.
 		if !m.lastKeyAt.IsZero() && time.Since(m.lastKeyAt) < 50*time.Millisecond {
 			var cmd tea.Cmd
+			state.resetSuggestionInput()
 			m.textarea, cmd = m.textarea.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
 			m.refitTextareaHeight()
 			return m, cmd
@@ -806,22 +833,21 @@ func (m Model) handleCoCreateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		cmd := m.sendCoCreate()
 		return m, cmd
 	case tea.KeyCtrlU:
+		state.resetSuggestionInput()
 		m.textarea.Reset()
 		m.refitTextareaHeight()
 		return m, nil
 	}
 
-	// Phím số 1/2/3 khi textarea trống và có gợi ý → điền gợi ý tương ứng (không gửi, có thể chỉnh sửa).
-	// Chỉ chặn khi ô nhập trống, tránh ảnh hưởng người dùng chủ động gõ số. Khi awaiting gợi ý không hiển thị,
-	// ở đây cũng không cần xét thêm (state.suggestions rỗng thì bỏ qua).
+	// Phím số 1/2/3 có thể ghép nối nhiều gợi ý: lần đầu điền vào, các lần sau nối bằng dấu chấm phẩy, chọn lặp thì bỏ qua.
+	// Mọi chỉnh sửa thủ công đều thoát trạng thái ghép nhanh, các số sau đó giữ ngữ nghĩa nhập bình thường.
 	if msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && !state.awaiting {
 		if r := msg.Runes[0]; r >= '1' && r <= '3' {
-			if strings.TrimSpace(m.textarea.Value()) == "" {
-				if sugs := state.suggestions(); int(r-'0') <= len(sugs) {
-					m.textarea.SetValue(sugs[r-'1'])
-					m.refitTextareaHeight()
-					return m, nil
-				}
+			if value, handled := state.appendSuggestion(int(r-'1'), m.textarea.Value()); handled {
+				m.textarea.SetValue(value)
+				m.textarea.CursorEnd()
+				m.refitTextareaHeight()
+				return m, nil
 			}
 		}
 	}
@@ -834,6 +860,7 @@ func (m Model) handleCoCreateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg, ok = cleanHumanKeyRunes(msg); !ok {
 		return m, nil
 	}
+	state.resetSuggestionInput()
 	if msg.Type == tea.KeyRunes {
 		m.lastKeyAt = time.Now()
 	}
@@ -861,83 +888,6 @@ func (m Model) exitCoCreate() (tea.Model, tea.Cmd) {
 	m.textarea.SetValue(initial)
 	m.textarea.Placeholder = placeholderForNewMode(m.startupMode)
 	return m, m.textarea.Focus()
-}
-
-func (m Model) handleAskUserKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.askState == nil {
-		return m, nil
-	}
-	state := m.askState
-	q := state.currentQuestion()
-
-	if state.typing {
-		switch msg.Type {
-		case tea.KeyEsc:
-			state.cancelCurrentTyping()
-			return m, nil
-		case tea.KeyEnter:
-			if state.finishCurrentAnswer() {
-				state.submit()
-				m.askState = nil
-				return m, m.textarea.Focus()
-			}
-			return m, nil
-		case tea.KeyBackspace, tea.KeyCtrlH:
-			if state.input != "" {
-				_, size := utf8.DecodeLastRuneInString(state.input)
-				state.input = state.input[:len(state.input)-size]
-			}
-			return m, nil
-		default:
-			if msg.Type == tea.KeyRunes {
-				state.input += utils.CleanInputRunes(msg.Runes)
-			}
-			return m, nil
-		}
-	}
-
-	switch msg.Type {
-	case tea.KeyEsc:
-		// đóng popup, trả về câu trả lời rỗng
-		state.request.resultCh <- askUserResult{
-			resp: &tools.AskUserResponse{
-				Answers: make(map[string]string),
-				Notes:   make(map[string]string),
-			},
-		}
-		m.askState = nil
-		return m, m.textarea.Focus()
-	case tea.KeyUp:
-		state.moveCursor(-1)
-	case tea.KeyDown:
-		state.moveCursor(1)
-	case tea.KeySpace:
-		if q.MultiSelect {
-			state.toggleSelection()
-			if state.cursor == len(q.Options) && !state.selected[state.cursor] {
-				state.input = ""
-			}
-		}
-	case tea.KeyEnter:
-		if q.MultiSelect {
-			if state.cursor == len(q.Options) {
-				state.toggleSelection()
-				if state.selected[state.cursor] {
-					state.typing = true
-				}
-				return m, nil
-			}
-			if len(state.selected) == 0 {
-				state.toggleSelection()
-			}
-		}
-		if state.finishCurrentAnswer() {
-			state.submit()
-			m.askState = nil
-			return m, m.textarea.Focus()
-		}
-	}
-	return m, nil
 }
 
 // overlayAboveInput đặt nổi overlay chồng phủ lên phần dưới của view base (phía trên inputBox),

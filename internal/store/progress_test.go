@@ -1,6 +1,8 @@
 package store
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/voocel/ainovel-cli/internal/domain"
@@ -9,7 +11,7 @@ import (
 func TestSetFlow(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
 
 	if err := store.Progress.SetFlow(domain.FlowRewriting); err != nil {
 		t.Fatalf("SetFlow: %v", err)
@@ -21,25 +23,10 @@ func TestSetFlow(t *testing.T) {
 	}
 }
 
-func TestSetNovelName(t *testing.T) {
-	dir := t.TempDir()
-	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
-
-	if err := store.Progress.SetNovelName("Đêm dài thắp đèn"); err != nil {
-		t.Fatalf("SetNovelName: %v", err)
-	}
-
-	p, _ := store.Progress.Load()
-	if p.NovelName != "Đêm dài thắp đèn" {
-		t.Fatalf("expected novel name updated, got %q", p.NovelName)
-	}
-}
-
 func TestSetFlowRejectsInvalidTransition(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
 
 	if err := store.Progress.SetFlow(domain.FlowRewriting); err != nil {
 		t.Fatalf("SetFlow rewriting: %v", err)
@@ -52,7 +39,7 @@ func TestSetFlowRejectsInvalidTransition(t *testing.T) {
 func TestUpdatePhaseRejectsRegression(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
 
 	if err := store.Progress.UpdatePhase(domain.PhaseOutline); err != nil {
 		t.Fatalf("UpdatePhase outline: %v", err)
@@ -62,11 +49,37 @@ func TestUpdatePhaseRejectsRegression(t *testing.T) {
 	}
 }
 
+func TestAdvancePhaseKeepsLaterPhase(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	_ = store.Progress.Init(10)
+
+	if err := store.Progress.UpdatePhase(domain.PhaseOutline); err != nil {
+		t.Fatalf("UpdatePhase outline: %v", err)
+	}
+	if err := store.Progress.AdvancePhase(domain.PhasePremise); err != nil {
+		t.Fatalf("AdvancePhase premise: %v", err)
+	}
+	p, err := store.Progress.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if p.Phase != domain.PhaseOutline {
+		t.Fatalf("phase = %s, want outline", p.Phase)
+	}
+}
+
 func TestStartChapter(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
 
+	if err := store.Progress.StartChapter(1); err == nil {
+		t.Fatal("expected StartChapter outside writing phase to fail")
+	}
+	if err := store.Progress.UpdatePhase(domain.PhaseWriting); err != nil {
+		t.Fatalf("UpdatePhase writing: %v", err)
+	}
 	if err := store.Progress.StartChapter(1); err != nil {
 		t.Fatalf("StartChapter: %v", err)
 	}
@@ -89,19 +102,20 @@ func TestStartChapter(t *testing.T) {
 func TestIsChapterCompleted(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
+	_ = store.Progress.UpdatePhase(domain.PhaseWriting)
 
-	if store.Progress.IsChapterCompleted(1) {
+	if completed, err := store.Progress.IsChapterCompleted(1); err != nil || completed {
 		t.Fatal("chapter 1 should not be completed initially")
 	}
 
 	_ = store.Progress.StartChapter(1)
 	_ = store.Progress.MarkChapterComplete(1, 5000, "", "")
 
-	if !store.Progress.IsChapterCompleted(1) {
+	if completed, err := store.Progress.IsChapterCompleted(1); err != nil || !completed {
 		t.Fatal("chapter 1 should be completed after MarkChapterComplete")
 	}
-	if store.Progress.IsChapterCompleted(2) {
+	if completed, err := store.Progress.IsChapterCompleted(2); err != nil || completed {
 		t.Fatal("chapter 2 should not be completed")
 	}
 }
@@ -109,13 +123,13 @@ func TestIsChapterCompleted(t *testing.T) {
 func TestSetPendingRewrites(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
 	_ = store.Progress.MarkChapterComplete(3, 3000, "", "")
 	_ = store.Progress.MarkChapterComplete(5, 3000, "", "")
 	_ = store.Progress.MarkChapterComplete(7, 3000, "", "")
 
 	chapters := []int{3, 5, 7}
-	if err := store.Progress.SetPendingRewrites(chapters, "Động cơ nhân vật không nhất quán"); err != nil {
+	if err := store.Progress.SetPendingRewrites(chapters, "động cơ nhân vật không liền mạch"); err != nil {
 		t.Fatalf("SetPendingRewrites: %v", err)
 	}
 
@@ -123,7 +137,7 @@ func TestSetPendingRewrites(t *testing.T) {
 	if len(p.PendingRewrites) != 3 {
 		t.Fatalf("expected 3 pending, got %d", len(p.PendingRewrites))
 	}
-	if p.RewriteReason != "Động cơ nhân vật không nhất quán" {
+	if p.RewriteReason != "động cơ nhân vật không liền mạch" {
 		t.Errorf("reason mismatch: %s", p.RewriteReason)
 	}
 }
@@ -131,10 +145,10 @@ func TestSetPendingRewrites(t *testing.T) {
 func TestSetPendingRewritesRejectsUnfinishedChapters(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
 	_ = store.Progress.MarkChapterComplete(3, 3000, "", "")
 
-	if err := store.Progress.SetPendingRewrites([]int{3, 5}, "kiểm tra"); err == nil {
+	if err := store.Progress.SetPendingRewrites([]int{3, 5}, "thử"); err == nil {
 		t.Fatal("expected unfinished chapter to be rejected")
 	}
 
@@ -147,7 +161,7 @@ func TestSetPendingRewritesRejectsUnfinishedChapters(t *testing.T) {
 func TestValidateChapterWorkRejectsCorruptPendingRewriteQueue(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 80)
+	_ = store.Progress.Init(80)
 	for ch := 1; ch <= 58; ch++ {
 		_ = store.Progress.MarkChapterComplete(ch, 3000, "", "")
 	}
@@ -167,11 +181,11 @@ func TestValidateChapterWorkRejectsCorruptPendingRewriteQueue(t *testing.T) {
 func TestCompleteRewrite(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
 	_ = store.Progress.MarkChapterComplete(3, 3000, "", "")
 	_ = store.Progress.MarkChapterComplete(5, 3000, "", "")
 	_ = store.Progress.MarkChapterComplete(7, 3000, "", "")
-	_ = store.Progress.SetPendingRewrites([]int{3, 5, 7}, "kiểm tra viết lại")
+	_ = store.Progress.SetPendingRewrites([]int{3, 5, 7}, "thử viết lại")
 	_ = store.Progress.SetFlow(domain.FlowRewriting)
 
 	// Hoàn thành chương 5
@@ -193,7 +207,7 @@ func TestCompleteRewrite(t *testing.T) {
 		t.Fatalf("expected 1 pending, got %d", len(p.PendingRewrites))
 	}
 
-	// Hoàn thành chương cuối → tự động đặt lại Flow
+	// Hoàn thành chương cuối → tự đặt lại Flow
 	_ = store.Progress.CompleteRewrite(7)
 	p, _ = store.Progress.Load()
 	if len(p.PendingRewrites) != 0 {
@@ -207,15 +221,65 @@ func TestCompleteRewrite(t *testing.T) {
 	}
 }
 
+func TestApplyReviewOutcomePreservesExistingRewriteQueue(t *testing.T) {
+	s := NewStore(t.TempDir())
+	_ = s.Progress.Init(3)
+	for _, ch := range []int{1, 2} {
+		_ = s.Progress.MarkChapterComplete(ch, 3000, "", "")
+	}
+	_ = s.Progress.SetPendingRewrites([]int{1, 2}, "làm lại sẵn có")
+	_ = s.Progress.SetFlow(domain.FlowRewriting)
+
+	p, err := s.Progress.ApplyReviewOutcome(domain.FlowWriting, nil, "thẩm định lần này đạt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Flow != domain.FlowRewriting || len(p.PendingRewrites) != 2 {
+		t.Fatalf("thẩm định mới đạt không được bỏ hàng đợi làm lại sẵn có: flow=%s queue=%v", p.Flow, p.PendingRewrites)
+	}
+}
+
+func TestApplyReviewOutcomeMergesPendingWork(t *testing.T) {
+	for _, flow := range []domain.FlowState{domain.FlowRewriting, domain.FlowPolishing} {
+		t.Run(string(flow), func(t *testing.T) {
+			s := NewStore(t.TempDir())
+			if err := s.Progress.Save(&domain.Progress{
+				Phase: domain.PhaseWriting, Flow: flow,
+				CompletedChapters: []int{1, 2, 3}, PendingRewrites: []int{3, 1},
+				RewriteReason: "yêu cầu làm lại ban đầu",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var reason string
+			for attempt := 0; attempt < 2; attempt++ {
+				p, err := s.Progress.ApplyReviewOutcome(flow, []int{1, 2, 2}, "yêu cầu thẩm định bổ sung")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(p.PendingRewrites, []int{3, 1, 2}) || p.Flow != flow {
+					t.Fatalf("thẩm định thêm phải giữ thứ tự cũ và nối khử trùng: %+v", p)
+				}
+				if !strings.Contains(p.RewriteReason, "yêu cầu làm lại ban đầu") || !strings.Contains(p.RewriteReason, "yêu cầu thẩm định bổ sung") {
+					t.Fatalf("mất lý do làm lại: %q", p.RewriteReason)
+				}
+				if attempt > 0 && p.RewriteReason != reason {
+					t.Fatalf("phát lại thẩm định không được nối trùng lý do: %q -> %q", reason, p.RewriteReason)
+				}
+				reason = p.RewriteReason
+			}
+		})
+	}
+}
+
 func TestCompleteRewrite_NotInQueue(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
 	_ = store.Progress.MarkChapterComplete(3, 3000, "", "")
 	_ = store.Progress.MarkChapterComplete(5, 3000, "", "")
-	_ = store.Progress.SetPendingRewrites([]int{3, 5}, "kiểm tra")
+	_ = store.Progress.SetPendingRewrites([]int{3, 5}, "thử")
 
-	// Hoàn thành chương không có trong hàng đợi không nên báo lỗi
+	// Hoàn thành chương không có trong hàng đợi không được báo lỗi
 	if err := store.Progress.CompleteRewrite(99); err != nil {
 		t.Fatalf("CompleteRewrite(99): %v", err)
 	}
@@ -228,11 +292,11 @@ func TestCompleteRewrite_NotInQueue(t *testing.T) {
 func TestClearPendingRewrites(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir)
-	_ = store.Progress.Init("test", 10)
+	_ = store.Progress.Init(10)
 	_ = store.Progress.MarkChapterComplete(1, 3000, "", "")
 	_ = store.Progress.MarkChapterComplete(2, 3000, "", "")
 	_ = store.Progress.MarkChapterComplete(3, 3000, "", "")
-	_ = store.Progress.SetPendingRewrites([]int{1, 2, 3}, "kiểm tra")
+	_ = store.Progress.SetPendingRewrites([]int{1, 2, 3}, "thử")
 	_ = store.Progress.SetFlow(domain.FlowRewriting)
 
 	if err := store.Progress.ClearPendingRewrites(); err != nil {

@@ -2,7 +2,6 @@ package exp
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/voocel/ainovel-cli/internal/domain"
@@ -56,39 +55,6 @@ func buildLocations(volumes []domain.VolumeOutline) map[int]chapterLocation {
 	return locs
 }
 
-// chapterHeaderRe Khop dong tieu de Markdown dau tien co so chuong (# Chuong N / ## Chuong 12 ...).
-var chapterHeaderRe = regexp.MustCompile(`^#+\s+第.+?章`)
-
-// atxTitleRe Trich xuat phan van ban cua tieu de ATX (# tieu de).
-var atxTitleRe = regexp.MustCompile(`^#{1,6}\s+(.+?)\s*$`)
-
-// stripChapterTitleHeader Bo dong dau tieu de neu dong do se trung lap voi tieu de thong nhat cua trinh xuat.
-// Hai truong hop: (1) "# Chuong N ..." (co so chuong); (2) Tieu de markdown ma van ban chinh la tieu de chuong nay
-// (writer thuong viet ten chuong thuan tuy lam tieu de vao dong dau noi dung, nhu "# lang que yeu thuong", trung lap voi
-// "Chuong N lang que yeu thuong" do trinh xuat tao ra). Cac h1 khac (nhu "# Loi mo dau") duoc coi la mot phan noi dung, giu lai.
-// Caller chiu trach nhiem TrimSpace truoc, nen cac dong trong dau khong nam trong pham vi xem xet.
-func stripChapterTitleHeader(content, title string) string {
-	first, rest, hasNewline := strings.Cut(content, "\n")
-	if !isChapterTitleLine(first, title) {
-		return content
-	}
-	if !hasNewline {
-		return ""
-	}
-	return strings.TrimLeft(rest, "\n")
-}
-
-func isChapterTitleLine(line, title string) bool {
-	if chapterHeaderRe.MatchString(line) {
-		return true
-	}
-	if title = strings.TrimSpace(title); title == "" {
-		return false
-	}
-	m := atxTitleRe.FindStringSubmatch(line)
-	return len(m) == 2 && strings.TrimSpace(m[1]) == title
-}
-
 // renderTXT Ghep noi van ban cuoi cung.
 //
 // Thu tu chuong do chapters quyet dinh (caller da sap xep tang dan theo so chuong va loai trung lap). bodies/titleIdx/locations
@@ -126,7 +92,7 @@ func renderTXT(
 			fmt.Fprintf(&b, "Chuong %d\n\n", ch)
 		}
 
-		body := stripChapterTitleHeader(strings.TrimSpace(bodies[ch]), title)
+		body := domain.ChapterBody(strings.TrimSpace(bodies[ch]), title)
 		b.WriteString(body)
 		b.WriteString("\n")
 		if i < len(chapters)-1 {

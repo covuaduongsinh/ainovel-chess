@@ -88,8 +88,14 @@ func newTestStore(t *testing.T, completed []int) *store.Store {
 	if err := s.Init(); err != nil {
 		t.Fatalf("init store: %v", err)
 	}
-	if err := s.Progress.Init("Ván Cờ Havana", len(completed)); err != nil {
+	if err := s.Book.Save(domain.BookMetadata{Title: "Ván Cờ Havana", Synopsis: "Giới thiệu thử."}); err != nil {
+		t.Fatalf("lưu thông tin tác phẩm: %v", err)
+	}
+	if err := s.Progress.Init(len(completed)); err != nil {
 		t.Fatalf("init progress: %v", err)
+	}
+	if err := s.Progress.UpdatePhase(domain.PhaseWriting); err != nil {
+		t.Fatalf("chuyển giai đoạn viết: %v", err)
 	}
 	for _, ch := range completed {
 		if err := s.Drafts.SaveFinalChapter(ch, fmt.Sprintf("Nội dung chương %d. Lâm bước tới bàn cờ.", ch)); err != nil {

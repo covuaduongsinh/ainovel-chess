@@ -20,8 +20,16 @@ func newTestStore(t *testing.T, novelName string, completed []int) (*store.Store
 	if err := s.Init(); err != nil {
 		t.Fatalf("init store: %v", err)
 	}
-	if err := s.Progress.Init(novelName, len(completed)); err != nil {
+	if err := s.Progress.Init(len(completed)); err != nil {
 		t.Fatalf("init progress: %v", err)
+	}
+	if novelName != "" {
+		if err := s.Book.Save(domain.BookMetadata{Title: novelName, Synopsis: "Đoạn giới thiệu thử nghiệm dành cho độc giả."}); err != nil {
+			t.Fatalf("save book: %v", err)
+		}
+	}
+	if err := s.Progress.UpdatePhase(domain.PhaseWriting); err != nil {
+		t.Fatalf("phase writing: %v", err)
 	}
 	for _, ch := range completed {
 		if err := s.Drafts.SaveFinalChapter(ch, fmt.Sprintf("Nội dung ch %d.", ch)); err != nil {
@@ -73,6 +81,31 @@ func TestRun_HappyPath_DefaultsToNovelDir(t *testing.T) {
 	// premise khong vao xuat (ban do sang tac, khong phai noi dung doc gia)
 	if strings.Contains(text, "Câu chuyện ánh sáng và bóng tối.") {
 		t.Errorf("premise must not appear in export:\n%s", text)
+	}
+}
+
+func TestRun_UsesCommittedTitleForCompletedChapter(t *testing.T) {
+	s, _ := newTestStore(t, "Ánh Chớp", []int{1})
+	if err := s.Outline.SaveOutline([]domain.OutlineEntry{{Chapter: 1, Title: "Tiêu đề kế hoạch"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Summaries.SaveSummary(domain.ChapterSummary{
+		Chapter: 1, Title: "Tiêu đề bản cuối", Summary: "Tóm tắt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Run(context.Background(), Deps{Store: s}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(res.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "Chuong 1  Tiêu đề bản cuối") || strings.Contains(text, "Tiêu đề kế hoạch") {
+		t.Fatalf("export title projection is wrong:\n%s", text)
 	}
 }
 
@@ -165,15 +198,10 @@ func TestRun_UnsupportedFormat(t *testing.T) {
 	}
 }
 
-func TestRun_FallbackFileNameWhenNovelNameEmpty(t *testing.T) {
-	s, dir := newTestStore(t, "", []int{1})
-	res, err := Run(context.Background(), Deps{Store: s}, Options{})
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	wantBase := filepath.Base(dir) + ".txt"
-	if filepath.Base(res.Path) != wantBase {
-		t.Errorf("Path base = %q want %q (fallback to dir name)", filepath.Base(res.Path), wantBase)
+func TestRunRejectsMissingBookMetadata(t *testing.T) {
+	s, _ := newTestStore(t, "", []int{1})
+	if _, err := Run(context.Background(), Deps{Store: s}, Options{}); err == nil {
+		t.Fatal("phải từ chối xuất khi thiếu thông tin tác phẩm")
 	}
 }
 

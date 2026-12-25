@@ -8,18 +8,26 @@ import (
 	"github.com/voocel/ainovel-cli/internal/store"
 )
 
-// EnsureChapterExpanded verifies that a chapter is inside the currently
-// expanded layered outline. Non-layered books and non-writing phases have no
-// layered range constraint.
+// EnsureChapterExpanded verifies that chapter work is in the writing phase and,
+// for layered books, inside the currently expanded outline.
 func EnsureChapterExpanded(st *store.Store, chapter int) error {
-	if st == nil || chapter <= 0 {
-		return nil
+	if st == nil {
+		return fmt.Errorf("store không được rỗng: %w", errs.ErrToolPrecondition)
+	}
+	if chapter <= 0 {
+		return fmt.Errorf("chapter must be > 0: %w", errs.ErrToolArgs)
 	}
 	progress, err := st.Progress.Load()
 	if err != nil {
 		return fmt.Errorf("load progress: %w: %w", errs.ErrStoreRead, err)
 	}
-	if progress == nil || !progress.Layered || progress.Phase != domain.PhaseWriting {
+	if progress == nil {
+		return fmt.Errorf("progress chưa được khởi tạo: %w", errs.ErrToolPrecondition)
+	}
+	if progress.Phase != domain.PhaseWriting {
+		return fmt.Errorf("chỉ được viết chương ở giai đoạn writing (phase hiện tại=%s): %w", progress.Phase, errs.ErrToolPrecondition)
+	}
+	if !progress.Layered {
 		return nil
 	}
 	boundary, err := st.Outline.CheckArcBoundary(chapter)
@@ -30,6 +38,6 @@ func EnsureChapterExpanded(st *store.Store, chapter int) error {
 		return nil
 	}
 	return fmt.Errorf(
-		"Chương %d không nằm trong phạm vi dàn ý phân tầng: viết lách phải dùng expand_arc mở rộng cung hoặc append_volume bổ sung tập trước; nếu toàn bộ sách đã hoàn thành hãy gọi save_foundation type=complete_book: %w",
+		"chương %d không nằm trong phạm vi dàn ý phân tầng: trước khi viết phải dùng expand_next_arc để mở rộng cung hoặc append_volume để thêm tập; nếu toàn bộ sách đã kết thúc hãy gọi save_foundation type=complete_book: %w",
 		chapter, errs.ErrToolPrecondition)
 }

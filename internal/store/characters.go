@@ -59,7 +59,12 @@ func (s *CharacterStore) LoadSnapshots(volume, arc int) ([]domain.CharacterSnaps
 
 // LoadLatestSnapshots tải ảnh chụp nhân vật gần nhất (tìm kiếm theo thứ tự tập-cung ngược).
 func (s *CharacterStore) LoadLatestSnapshots() ([]domain.CharacterSnapshot, error) {
-	volumes, _ := s.outline.LoadLayeredOutline()
+	// Thiếu dàn ý→(nil,nil) đã được tiêu hoá trong LoadLayeredOutline; hỏng thì phải ném lên, nếu không ảnh chụp nhân vật
+	// sẽ biến mất âm thầm cùng dàn ý phân tầng hỏng, việc viết mất tính liên tục nhân vật mà không ai hay.
+	volumes, err := s.outline.LoadLayeredOutline()
+	if err != nil {
+		return nil, err
+	}
 	if len(volumes) == 0 {
 		return nil, nil
 	}
@@ -78,17 +83,50 @@ func (s *CharacterStore) LoadLatestSnapshots() ([]domain.CharacterSnapshot, erro
 	return nil, nil
 }
 
+// LoadSnapshotsBefore đọc ảnh chụp gần nhất của cung đã kết thúc trước chương đích; ảnh chụp của cung hiện tại chứa
+// trạng thái sau khi viết xong cung đó, không được dùng làm sự thật tiền đề cho chương cũ trong cung. Không có ảnh chụp lịch sử thì trả nil.
+func (s *CharacterStore) LoadSnapshotsBefore(chapter int) ([]domain.CharacterSnapshot, error) {
+	volumes, err := s.outline.LoadLayeredOutline()
+	if err != nil {
+		return nil, err
+	}
+	var prior [][2]int
+	endChapter := 0
+scan:
+	for _, volume := range volumes {
+		for _, arc := range volume.Arcs {
+			endChapter += len(arc.Chapters)
+			if endChapter >= chapter {
+				break scan
+			}
+			if len(arc.Chapters) > 0 {
+				prior = append(prior, [2]int{volume.Index, arc.Index})
+			}
+		}
+	}
+	for i := len(prior) - 1; i >= 0; i-- {
+		snapshots, err := s.LoadSnapshots(prior[i][0], prior[i][1])
+		if err != nil {
+			return nil, err
+		}
+		if len(snapshots) > 0 {
+			return snapshots, nil
+		}
+	}
+	return nil, nil
+}
+
 func renderCharacters(chars []domain.Character) string {
 	var b strings.Builder
 	b.WriteString("# Hồ sơ nhân vật\n\n")
 	for _, c := range chars {
-		fmt.Fprintf(&b, "## %s（%s）\n\n", c.Name, c.Role)
+		fmt.Fprintf(&b, "## %s (%s)\n\n", c.Name, c.Role)
 		fmt.Fprintf(&b, "%s\n\n", c.Description)
 		if c.Arc != "" {
 			fmt.Fprintf(&b, "**Cung nhân vật**: %s\n\n", c.Arc)
 		}
 		if len(c.Traits) > 0 {
-			fmt.Fprintf(&b, "**Đặc điểm**: %s\n\n", strings.Join(c.Traits, "、"))
+			fmt.Fprintf(&b, "**Đặc điểm**: %s\n\n", strings.Join(c.Traits, ", "))
 		}
 	}
 	return b.String()

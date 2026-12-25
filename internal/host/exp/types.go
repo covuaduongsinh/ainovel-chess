@@ -1,9 +1,9 @@
 // Package exp thuc hien kha nang xuat cac chuong da hoan thanh.
 //
 // Doi xung voi imp/: IO chi cuc bo, khong phu thuoc LLM, khong thay doi trang thai store. Xuat co the chay
-// dong thoi voi Coordinator (chi doc Progress + ban thao cuoi chuong), thuoc kha nang ngang.
+// dong thoi voi Engine (chi doc Progress + ban thao cuoi chuong), thuoc kha nang ngang.
 //
-// Phien ban dau chi ho tro TXT; EPUB de lai vong tiep theo.
+// Hien ho tro TXT, EPUB va Markdown.
 package exp
 
 import "github.com/voocel/ainovel-cli/internal/store"
@@ -54,7 +54,7 @@ type Options struct {
 	Formats []Format
 
 	// OutPath Duong dan file dau ra (hoac base khi Formats non-empty); rong thi dung
-	// {novelDir}/{TenSach}.{ext}, ext do Format quyet dinh (TenSach rong thi dung ten thu muc).
+	// {novelDir}/{BookMetadata.Title}.{ext}, ext do Format quyet dinh.
 	OutPath string
 
 	// From / To Pham vi chuong, dong kin. 0 co nghia la tu chuong 1 / den chuong cuoi.

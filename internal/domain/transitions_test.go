@@ -43,23 +43,3 @@ func TestCanTransitionFlow(t *testing.T) {
 		}
 	}
 }
-
-func TestExtractNovelNameFromPremise_Placeholder(t *testing.T) {
-	cases := []struct {
-		name    string
-		premise string
-		want    string
-	}{
-		{"tên thật", "# Đêm Dài Sắp Rạng\n\n## Đề tài", "Đêm Dài Sắp Rạng"},
-		{"có dấu nháy kép", "# «Bờ Kia Ngân Hà»\n## Đề tài", "Bờ Kia Ngân Hà"},
-		{"placeholder-Tên truyện", "# Tên truyện\n## Đề tài", ""},
-		{"placeholder-Tên ví dụ", "# «Tên ví dụ»\n## Đề tài", ""},
-		{"placeholder-Tên truyện thật", "# Tên truyện thật\n## Đề tài", ""},
-		{"dòng đầu không phải tiêu đề", "Văn bản thuần dòng đầu\n# Tên truyện", ""},
-	}
-	for _, c := range cases {
-		if got := ExtractNovelNameFromPremise(c.premise); got != c.want {
-			t.Errorf("%s: got %q want %q", c.name, got, c.want)
-		}
-	}
-}

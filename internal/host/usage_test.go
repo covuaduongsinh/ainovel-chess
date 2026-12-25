@@ -1,11 +1,50 @@
 package host
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/voocel/agentcore"
 	"github.com/voocel/ainovel-cli/internal/models"
 )
+
+func TestUsageTrackerReplaySessionsReadsWorkerLogs(t *testing.T) {
+	dir := t.TempDir()
+	sessionsDir := filepath.Join(dir, "meta", "sessions", "agents")
+	if err := os.MkdirAll(sessionsDir, 0o755); err != nil {
+		t.Fatalf("mkdir sessions: %v", err)
+	}
+	rec := sessionRecord{
+		Role: agentcore.RoleAssistant,
+		Usage: &agentcore.Usage{
+			Input: 1200, Output: 300, CacheRead: 800,
+		},
+		Meta: &sessionRecordMeta{Provider: "openrouter", Model: "test-model"},
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshal session: %v", err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(filepath.Join(sessionsDir, "writer-ch01.jsonl"), data, 0o644); err != nil {
+		t.Fatalf("write session: %v", err)
+	}
+
+	tk := NewUsageTracker(nil, nil)
+	n, err := tk.ReplaySessions(dir)
+	if err != nil {
+		t.Fatalf("ReplaySessions: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("replayed messages = %d, want 1", n)
+	}
+	_, input, output, cacheRead, _ := tk.Totals()
+	if input != 1200 || output != 300 || cacheRead != 800 {
+		t.Fatalf("replayed totals = input:%d output:%d cache:%d", input, output, cacheRead)
+	}
+}
 
 // makeUsageMsg tao mot tin nhan ma callback OnMessage co the chap nhan (co Usage).
 // Role phai duoc dat tuong minh thanh assistant: UsageTracker.Record hien tai loc theo role,
@@ -53,9 +92,9 @@ func Test_pushSample_RingBuffer(t *testing.T) {
 func Test_UsageTracker_RecordAccumulates(t *testing.T) {
 	tk := NewUsageTracker(nil, nil) // modelSet=nil -> di qua du phong provider Cost, khong anh huong logic tich luy
 
-	tk.Record("writer", makeUsageMsg(1000, 800, 0, 200))
-	tk.Record("writer", makeUsageMsg(1500, 1200, 100, 300))
-	tk.Record("editor", makeUsageMsg(500, 0, 0, 100))
+	tk.Record("writer", "", makeUsageMsg(1000, 800, 0, 200))
+	tk.Record("writer", "", makeUsageMsg(1500, 1200, 100, 300))
+	tk.Record("editor", "", makeUsageMsg(500, 0, 0, 100))
 
 	cost, in, out, cr, cw := tk.Totals()
 	if in != 3000 || out != 600 || cr != 2000 || cw != 100 {
@@ -82,9 +121,9 @@ func Test_UsageTracker_RecordAccumulates(t *testing.T) {
 // deu quy ve cung mot key "architect" (tranh bi /model cat thanh nhieu dong khi chuyen sub-role).
 func Test_UsageTracker_ArchitectAliasNormalized(t *testing.T) {
 	tk := NewUsageTracker(nil, nil)
-	tk.Record("architect_short", makeUsageMsg(100, 50, 0, 20))
-	tk.Record("architect_mid", makeUsageMsg(200, 100, 0, 40))
-	tk.Record("architect_long", makeUsageMsg(300, 150, 0, 60))
+	tk.Record("architect_short", "", makeUsageMsg(100, 50, 0, 20))
+	tk.Record("architect_mid", "", makeUsageMsg(200, 100, 0, 40))
+	tk.Record("architect_long", "", makeUsageMsg(300, 150, 0, 60))
 
 	per := tk.PerAgent()
 	if len(per) != 1 {
@@ -129,7 +168,7 @@ func Test_UsageTracker_PerModelAccumulates(t *testing.T) {
 
 func Test_UsageTracker_RecordUsesActualUsageModel(t *testing.T) {
 	tk := NewUsageTracker(nil, nil)
-	tk.Record("writer", agentcore.Message{
+	tk.Record("writer", "", agentcore.Message{
 		Role: agentcore.RoleAssistant,
 		Usage: &agentcore.Usage{
 			Provider: "openrouter",
@@ -153,7 +192,7 @@ func Test_UsageTracker_RecordUsesActualUsageModel(t *testing.T) {
 
 func Test_UsageTracker_ProviderOnlyDoesNotInventModelKey(t *testing.T) {
 	tk := NewUsageTracker(nil, nil)
-	tk.Record("writer", agentcore.Message{
+	tk.Record("writer", "", agentcore.Message{
 		Role: agentcore.RoleAssistant,
 		Usage: &agentcore.Usage{
 			Provider: "openrouter",
@@ -174,11 +213,11 @@ func Test_UsageTracker_RecentWindowReflectsLatest(t *testing.T) {
 
 	// 5 lan dau hit rat thap (kich ban chuong dau)
 	for i := 0; i < 5; i++ {
-		tk.Record("writer", makeUsageMsg(1000, 0, 0, 200))
+		tk.Record("writer", "", makeUsageMsg(1000, 0, 0, 200))
 	}
 	// 8 lan sau (>5) hit cao (kich ban trang thai on dinh)
 	for i := 0; i < 8; i++ {
-		tk.Record("writer", makeUsageMsg(1000, 900, 0, 200))
+		tk.Record("writer", "", makeUsageMsg(1000, 900, 0, 200))
 	}
 
 	per := tk.PerAgent()
@@ -264,7 +303,7 @@ func Test_UsageTracker_CacheCapableSticky(t *testing.T) {
 		Input: 1000, CacheRead: 500, Output: 200, CacheCapable: true,
 	}
 	// Them mot lan goi "mo hinh khong ho tro cache"
-	tk.Record("writer", makeUsageMsg(500, 0, 0, 100))
+	tk.Record("writer", "", makeUsageMsg(500, 0, 0, 100))
 
 	per := tk.PerAgent()
 	if len(per) != 1 || per[0].Role != "writer" {
@@ -284,7 +323,7 @@ func Test_UsageTracker_PerAgentSkipsZero(t *testing.T) {
 	tk := NewUsageTracker(nil, nil)
 	// Tao mot role nhung khong tieu thu token (truong hop cuc doan)
 	tk.perAgent["ghost"] = &agentTotals{}
-	tk.Record("writer", makeUsageMsg(100, 50, 0, 20))
+	tk.Record("writer", "", makeUsageMsg(100, 50, 0, 20))
 
 	per := tk.PerAgent()
 	if len(per) != 1 || per[0].Role != "writer" {
@@ -292,11 +331,13 @@ func Test_UsageTracker_PerAgentSkipsZero(t *testing.T) {
 	}
 }
 
-// Test_UsageTracker_MissingAssistantUsageCounted kiem tra ranh gioi phan dinh cua missingAssistantUsage:
-//   - Duong tich luy chi xem Usage != nil (khong rang buoc Role)
-//   - Duong chan doan yeu cau Role=Assistant va Content khong rong -- day moi giong "mot phan hoi LLM that nhung
-//     khong nhan duoc usage", tuong ung bieu hien dien hinh cua upstream streaming khong gui final chunk include_usage cua OpenAI.
-//     Cac truong hop khac (tin nhan user/tool, assistant co content rong) khong tinh la missing.
+// Test_UsageTracker_MissingAssistantUsageCounted kiểm tra ranh giới phán định của bộ đếm
+// missingAssistantUsage:
+//   - Đường cộng dồn chỉ xem Usage != nil (không ràng buộc Role)
+//   - Đường chẩn đoán yêu cầu Role=Assistant và Content khác rỗng — đây mới giống "một phản hồi LLM thật nhưng
+//     không nhận được usage", ứng với biểu hiện điển hình khi upstream streaming không gửi final chunk
+//     include_usage của OpenAI. Các trường hợp khác (tin nhắn user/tool, assistant có content rỗng)
+//     không tính là missing.
 func Test_UsageTracker_MissingAssistantUsageCounted(t *testing.T) {
 	tk := NewUsageTracker(nil, nil)
 
@@ -308,15 +349,15 @@ func Test_UsageTracker_MissingAssistantUsageCounted(t *testing.T) {
 	}
 
 	// assistant + co Content + nil Usage -> trong giong phan hoi that nhung thieu usage, tinh vao chan doan
-	tk.Record("writer", withContent("hi"))
-	tk.Record("writer", withContent("again"))
+	tk.Record("writer", "", withContent("hi"))
+	tk.Record("writer", "", withContent("again"))
 	// assistant nhung Content rong -> duong khoi phuc bat thuong hoac tin nhan placeholder, khong tinh la missing
-	tk.Record("writer", agentcore.Message{Role: agentcore.RoleAssistant})
+	tk.Record("writer", "", agentcore.Message{Role: agentcore.RoleAssistant})
 	// Tin nhan user/tool tu nhien khong mang usage, du Content co rong hay khong cung khong tinh la missing
-	tk.Record("writer", agentcore.Message{Role: agentcore.RoleUser, Content: []agentcore.ContentBlock{agentcore.TextBlock("u")}})
-	tk.Record("writer", agentcore.Message{Role: agentcore.RoleTool, Content: []agentcore.ContentBlock{agentcore.TextBlock("t")}})
+	tk.Record("writer", "", agentcore.Message{Role: agentcore.RoleUser, Content: []agentcore.ContentBlock{agentcore.TextBlock("u")}})
+	tk.Record("writer", "", agentcore.Message{Role: agentcore.RoleTool, Content: []agentcore.ContentBlock{agentcore.TextBlock("t")}})
 	// Co usage binh thuong -> di qua duong tich luy, khong tinh vao chan doan
-	tk.Record("writer", makeUsageMsg(100, 50, 0, 20))
+	tk.Record("writer", "", makeUsageMsg(100, 50, 0, 20))
 
 	if got := tk.MissingAssistantUsage(); got != 2 {
 		t.Errorf("MissingAssistantUsage=%d, want 2", got)
@@ -336,7 +377,7 @@ func Test_UsageTracker_CacheCapableFromFacts(t *testing.T) {
 	tk := NewUsageTracker(nil, nil) // modelSet=nil -> resolveCost luon capable=false
 
 	// Mot lan co CacheWrite (mo phong lan dau ghi vao cache, registry khong danh dau capable, nhung thuc te chung minh ho tro)
-	tk.Record("writer", makeUsageMsg(1000, 0, 200, 100))
+	tk.Record("writer", "", makeUsageMsg(1000, 0, 200, 100))
 	per := tk.PerAgent()
 	if len(per) != 1 || !per[0].CacheCapable {
 		t.Fatalf("CacheWrite > 0 nen danh dau CacheCapable=true ngay, got %+v", per)
@@ -346,7 +387,7 @@ func Test_UsageTracker_CacheCapableFromFacts(t *testing.T) {
 	}
 
 	// Nguoc lai: role hoan toan khong co hoat dong cache, CacheCapable phai giu false
-	tk.Record("editor", makeUsageMsg(500, 0, 0, 100))
+	tk.Record("editor", "", makeUsageMsg(500, 0, 0, 100))
 	per = tk.PerAgent()
 	for _, a := range per {
 		if a.Role == "editor" && a.CacheCapable {
@@ -365,7 +406,7 @@ func Test_UsageTracker_AccumulatesAnyRoleWithUsage(t *testing.T) {
 		Role:  agentcore.RoleSystem,
 		Usage: &agentcore.Usage{Input: 200, Output: 50, CacheRead: 100},
 	}
-	tk.Record("writer", hypothetical)
+	tk.Record("writer", "", hypothetical)
 
 	_, in, out, cr, _ := tk.Totals()
 	if in != 200 || out != 50 || cr != 100 {
@@ -389,8 +430,8 @@ func Test_UsageTracker_OnCostCallback(t *testing.T) {
 			Usage: &agentcore.Usage{Input: 100, Output: 10, Cost: &agentcore.Cost{Total: cost}},
 		}
 	}
-	tk.Record("writer", msg(0.5))
-	tk.Record("writer", msg(0.25))
+	tk.Record("writer", "", msg(0.5))
+	tk.Record("writer", "", msg(0.25))
 
 	if len(got) != 2 || got[0] != 0.5 || got[1] != 0.75 {
 		t.Fatalf("onCost should carry growing totals, got %v", got)
@@ -404,11 +445,72 @@ func Test_UsageTracker_OnMissingUsageOnce(t *testing.T) {
 	tk.SetOnMissingUsage(func() { fired++ })
 
 	noUsage := agentcore.Message{Role: agentcore.RoleAssistant, Content: []agentcore.ContentBlock{agentcore.TextBlock("van ban")}}
-	tk.Record("writer", noUsage)
-	tk.Record("writer", noUsage)
-	tk.Record("editor", noUsage)
+	tk.Record("writer", "", noUsage)
+	tk.Record("writer", "", noUsage)
+	tk.Record("editor", "", noUsage)
 
 	if fired != 1 {
 		t.Fatalf("onMissingUsage should fire exactly once, got %d", fired)
+	}
+}
+
+// TestCacheBreakDetection kiểm chứng bốn hướng của phát hiện đứt chuỗi cache:
+// trong cùng phiên, tiền tố dài ra + lượng trúng tụt mạnh → đứt; đổi task (spawn mới) → đổi đường nền không so sánh;
+// tiền tố ngắn lại (nén trong phiên) → chỉ đặt lại đường nền không cảnh báo; mức giảm không thỏa ngưỡng kép (tương đối 5%
+// và tuyệt đối 2000) → không cảnh báo.
+func TestCacheBreakDetection(t *testing.T) {
+	tk := NewUsageTracker(nil, nil)
+
+	// Dựng đường nền: tiền tố 30k, trúng 28k.
+	tk.Record("writer", "Viết chương 1", makeUsageMsg(30000, 28000, 0, 100))
+	if got := tk.OverallCacheBreaks(); got != 0 {
+		t.Fatalf("Tin đầu tiên không được phán là đứt, got %d", got)
+	}
+
+	// Trong cùng phiên tiền tố dài ra mà lượng trúng tụt mạnh (28k→4k) → đứt.
+	tk.Record("writer", "Viết chương 1", makeUsageMsg(34000, 4096, 0, 100))
+	if got := tk.OverallCacheBreaks(); got != 1 {
+		t.Fatalf("Tiền tố dài ra + lượng trúng tụt mạnh phải phán 1 lần đứt, got %d", got)
+	}
+
+	// Trong cùng phiên tiền tố ngắn lại (nén ngữ cảnh, 4.4k < 34k) → đặt lại đường nền, không cảnh báo.
+	tk.Record("writer", "Viết chương 1", makeUsageMsg(4400, 0, 0, 100))
+	if got := tk.OverallCacheBreaks(); got != 1 {
+		t.Fatalf("Tiền tố ngắn lại phải coi là nén và đặt lại, got %d", got)
+	}
+
+	// Trên đường nền mới giảm nhẹ (mức giảm < ngưỡng tuyệt đối 2000) → không cảnh báo.
+	tk.Record("writer", "Viết chương 1", makeUsageMsg(36000, 30000, 0, 100))
+	tk.Record("writer", "Viết chương 1", makeUsageMsg(38000, 28500, 0, 100))
+	if got := tk.OverallCacheBreaks(); got != 1 {
+		t.Fatalf("Giảm 1.5k chưa qua ngưỡng tuyệt đối thì không được cảnh báo, got %d", got)
+	}
+
+	// Đổi task = spawn mới = dòng cache mới: dù tiền tố request đầu không ngắn hơn request cuối của phiên trước
+	// (38k → 40k) và lượng trúng tụt mạnh (28.5k→0) cũng không so sánh, không cảnh báo. Đây là ca hồi quy
+	// "nhiều phiên ngắn liên tiếp báo nhầm": chiều phát hiện phải khớp độ mịn phiên của prompt_cache_key.
+	tk.Record("writer", "Viết chương 2", makeUsageMsg(40000, 0, 0, 100))
+	if got := tk.OverallCacheBreaks(); got != 1 {
+		t.Fatalf("Đổi task thì đổi đường nền, không được so sánh xuyên phiên, got %d", got)
+	}
+
+	// Đứt lần nữa trong phiên mới → cảnh báo bình thường (chứng minh đường nền mới đã có hiệu lực).
+	tk.Record("writer", "Viết chương 2", makeUsageMsg(45000, 38000, 0, 100))
+	tk.Record("writer", "Viết chương 2", makeUsageMsg(48000, 5000, 0, 100))
+	if got := tk.OverallCacheBreaks(); got != 2 {
+		t.Fatalf("Đứt trong phiên mới phải được phát hiện bình thường, got %d", got)
+	}
+
+	// Mức giảm tương đối <5% (100k→96k, giảm 4%) → không cảnh báo (dù giảm tuyệt đối 4k > 2000).
+	tk.Record("editor", "Thẩm định cung một", makeUsageMsg(120000, 100000, 0, 100))
+	tk.Record("editor", "Thẩm định cung một", makeUsageMsg(125000, 96000, 0, 100))
+	if got := tk.OverallCacheBreaks(); got != 2 {
+		t.Fatalf("Giảm tương đối 4%% chưa qua ngưỡng 5%% thì không được cảnh báo, got %d", got)
+	}
+
+	// Quy thuộc per-role: lần đứt được ghi dưới tên writer và vào Snapshot.
+	snap := tk.Snapshot()
+	if snap.Overall.CacheBreaks != 2 || snap.PerAgent["writer"].CacheBreaks != 2 {
+		t.Fatalf("Bộ đếm đứt phải vào snapshot: overall=%d writer=%d", snap.Overall.CacheBreaks, snap.PerAgent["writer"].CacheBreaks)
 	}
 }

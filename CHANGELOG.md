@@ -8,6 +8,24 @@ Nhật ký này tập trung vào các thay đổi của **bản Việt hóa** so
 
 ## [Chưa phát hành]
 
+### Đồng bộ upstream `voocel/ainovel-cli` (tới `25bd75c`, 2026-11-28)
+
+Kế hoạch: [docs/plans/2026-12-25-dong-bo-upstream.md](docs/plans/2026-12-25-dong-bo-upstream.md).
+
+- **Kiến trúc Engine + Arbiter** thay vòng lặp Coordinator; vai `coordinator` và công cụ
+  `ask_user` bị bỏ.
+- **Mới:** nghiệm thu từng chương (`/review`, `/next`), mở lại sách (`/reopen`), đồng bộ
+  chương sửa ngoài (`/sync`), `/import` viết lại, `/config` đa mô hình (TUI), khoá thư mục
+  sách, thông tin tác phẩm ở `meta/book.json`, thông báo Windows, nhắc phiên bản mới.
+- **Web UI:** nút **☑ Nghiệm thu**; nhập truyện có bước xác nhận cách tách chương và trạng
+  thái truyện; bỏ hộp thoại hỏi đáp và thanh "Ngữ cảnh".
+
+**Thay đổi phá vỡ / cần lưu ý:**
+- Bỏ cờ `--config`. Vai `coordinator` còn sót trong cấu hình cũ được bỏ qua kèm cảnh báo.
+- Không thể bắt đầu sách mới trong thư mục đã có chương hoàn thành.
+- Tự cập nhật trỏ về `covuaduongsinh/ainovel-chess` thay vì upstream.
+- Luật lint `non_cjk_fragments` thành `foreign_script_fragments` (hợp với văn tiếng Việt).
+
 ### Đã thêm
 - **Truyện tranh** — khả năng ngang mới [internal/host/comic](internal/host/comic/) dựng
   **trang truyện tranh hoàn chỉnh, xuất bản được** từ các chương đã hoàn thành, ghi vào

@@ -2,7 +2,7 @@
   // Provider, model và mức độ suy luận mặc định sử dụng.
   // ★ Giá trị provider là tên key trong mục providers bên dưới (một "con trỏ"), không phải tên giao thức——
   //   Đổi provider phải đảm bảo providers có mục cùng tên, không thì khởi động sẽ báo "chưa cấu hình thông tin xác thực".
-  //   Chuyển đổi qua panel /model trong lúc chạy sẽ ghi lại vào cấu hình toàn cục ~/.ainovel/config.json.
+  //   Trong lúc chạy, dùng /config để quản lý thư viện Provider/model, dùng /model để chuyển giữa các model đã lưu.
   "provider": "openrouter",
   "model": "google/gemini-2.5-flash",
   // Tùy chọn. Mức độ suy luận mặc định: off / low / medium / high / xhigh / max.
@@ -16,8 +16,13 @@
     "openrouter": {
       "api_key": "sk-or-v1-xxx",
       "base_url": "https://openrouter.ai/api/v1",
-      // Tùy chọn. Khai báo danh sách model cho panel /model; bỏ qua thì fallback về các model cùng provider đã dùng trong config.
-      "models": ["google/gemini-3.0-flash", "google/gemini-3.1-pro"],
+      // Tùy chọn. Khai báo danh sách model cho panel /model kèm cửa sổ ngữ cảnh riêng từng model; mảng chuỗi kiểu cũ vẫn dùng được.
+      // json_schema là ghi đè tường minh cho đầu ra có cấu trúc gốc: true=xác nhận hỗ trợ, false=xác nhận không hỗ trợ,
+      // bỏ qua=theo năng lực của adapter. Nên ghi rõ với proxy tùy chỉnh hoặc khi năng lực phụ thuộc model cụ thể.
+      "models": [
+        { "name": "google/gemini-3.0-flash", "context_window": 200000 },
+        { "name": "google/gemini-3.1-pro", "context_window": 1000000 }
+      ],
       // Tùy chọn. Tham số bổ sung truyền thẳng vào mỗi request của provider (tham số sampling như temperature/top_p/
       // min_p, hoặc key riêng của nhà cung cấp như chat_template_kwargs để bật think của nvidia), gộp vào request body.
       // Chỉ có tác dụng với provider tương thích OpenAI (openrouter/deepseek/qwen/glm/grok/ollama…);
@@ -32,7 +37,7 @@
     },
     "anthropic": {
       "api_key": "sk-ant-xxx",
-      "models": ["claude-sonnet-4", "claude-opus-4"]
+      "models": [{ "name": "claude-sonnet-4-6", "json_schema": true }]
     },
     "claude-code": {
       // Tích hợp Claude Code: dùng gói thuê bao qua một CẦU NỐI NỘI BỘ tương thích giao thức Anthropic.
@@ -50,7 +55,10 @@
       // ollama / bedrock / proxy tùy chỉnh khai báo type có thể bỏ qua api_key
       // base_url cần có /v1 (endpoint tương thích OpenAI của ollama nằm dưới /v1)
       "base_url": "http://localhost:11434/v1",
-      "models": ["qwen3:14b"]
+      "models": [{ "name": "qwen3:14b", "context_window": 32768 }],
+      // Tùy chọn. Watchdog cho stream bị treo (Go duration, mặc định "5m"): suy luận cục bộ chậm như
+      // LocalAI/ollama có thể mất hơn 5 phút mới ra chunk đầu, nới theo từng provider, không ảnh hưởng kênh khác
+      "stream_idle_timeout": "15m"
     },
     "claude-code-proxy": {
       // Proxy Anthropic tùy chỉnh. Nếu upstream chỉ cho phép truy cập qua Claude Code client,
@@ -59,7 +67,7 @@
       "type": "anthropic",
       "api_key": "sk-xxx",
       "base_url": "https://proxy.example.com",
-      "models": ["claude-sonnet-4-6"],
+      "models": [{ "name": "claude-sonnet-4-6", "context_window": 1000000 }],
       "extra": {
         "user_agent": "claude-code/2.1.183",
         "anthropic_beta": "claude-code-20250219",
@@ -77,11 +85,20 @@
       "type": "openai",
       "api_key": "sk-xxx",
       "base_url": "https://proxy.example.com/v1",
-      "models": ["gpt-5.4", "gpt-5.4-mini", "MiniMax-M3"],
+      "models": [
+        { "name": "gpt-5.4", "context_window": 400000, "json_schema": true },
+        { "name": "gpt-5.4-mini" },
+        { "name": "MiniMax-M3", "context_window": 1000000 }
+      ],
       // Tùy chọn. Endpoint giao thức OpenAI: chat (mặc định /v1/chat/completions)/
       // responses (/v1/responses). Proxy kiểu Codex thường cần responses.
       "api": "responses",
       "extra": {
+        // Tùy chọn. Khóa định tuyến cache prompt_cache_key mặc định chỉ gửi cho api.openai.com chính thức——
+        // các endpoint tương thích bên thứ ba không có quy ước thống nhất cho trường lạ (endpoint khắt khe như
+        // Groq/Cerebras/Volcengine sẽ trả 400, proxy đóng gói lại sẽ âm thầm bỏ qua). Khi chắc chắn proxy
+        // của bạn chuyển nguyên request body tới OpenAI, bật mục này để tăng tỉ lệ trúng cache.
+        "prompt_cache_params": true,
         "user_agent": "codex-tui/0.142.3 (Mac OS 26.5.1; arm64) Apple_Terminal/470.2 (codex-tui; 0.142.3)",
         "headers": {
           "Originator": "codex-tui",
@@ -94,10 +111,10 @@
 
   // Tùy chọn. Ghi đè model mặc định theo từng vai trò; vai trò chưa cấu hình dùng model ở trên.
   // reasoning_effort cũng có thể ghi đè theo vai trò; chưa cấu hình thì kế thừa reasoning_effort cấp trên.
-  // Vai trò: coordinator / architect / writer / editor. fallbacks thử lần lượt khi model chính thất bại.
+  // Vai trò: architect / writer / editor. fallbacks thử lần lượt khi model chính thất bại.
   // Lưu ý: provider ở đây cũng là "con trỏ", phải trỏ vào key tồn tại trong providers.
   // Mẹo: "/model auto" (Chuẩn) hoặc "/model auto tietkiem" (Tiết kiệm) — hoặc 2 nút "Tự chọn" ở Web — áp preset Claude vào roles:
-  //   Chuẩn = writer/architect Opus 4.8 + coordinator/editor Sonnet 4.6; Tiết kiệm = writer/architect/editor Sonnet 4.6 + coordinator Haiku 4.5 (bỏ Opus). Đều qua provider "claude-code".
+  //   Chuẩn = writer/architect Opus 4.8 + editor Sonnet 4.6; Tiết kiệm = writer/architect/editor Sonnet 4.6 (bỏ Opus). Đều qua provider "claude-code".
   // "roles": {
   //   "writer": {
   //     "provider": "anthropic",
@@ -111,10 +128,8 @@
   // Phong cách viết: default / suspense / fantasy / romance.
   "style": "default"
 
-  // Tùy chọn. Chỉ định tường minh kích thước cửa sổ context dùng cho nén ngữ cảnh. Bỏ qua / 0 = tự động phân tích theo tên model
-  // (registry tra cứu được dùng cửa sổ thật, không tra được thì mặc định 200k). Cấu hình thì ưu tiên dùng:
-  // có thể chỉ định cửa sổ thật cho model tùy chỉnh không có trong registry, hoặc ghim cửa sổ danh nghĩa 1M
-  // xuống 300k để kích hoạt nén sớm, tránh nén trong vùng chú ý suy giảm. Chỉ ảnh hưởng ngưỡng nén, không thay đổi độ dài request API thực tế.
+  // Cửa sổ context toàn cục kiểu cũ, giữ lại làm giá trị dự phòng cho mọi model. Ưu tiên thấp hơn models[].context_window,
+  // cao hơn registry model và mặc định 200k. Chỉ ảnh hưởng ngưỡng nén, không thay đổi độ dài request API thực tế.
   // "context_window": 300000
 
   // Tùy chọn. Ngân sách chi phí mỗi cuốn sách (thư mục output), cầu dao bảo hiểm chạy không giám sát. book_usd > 0 mới kích hoạt.
@@ -127,17 +142,24 @@
   //   "hard_stop": false
   // },
 
-  // Tùy chọn. Cảnh báo không giám sát, mặc định bật (thông báo desktop macOS osascript / Linux notify-send).
-  // Cấu hình command thì chuyển sang lệnh tùy chỉnh (push điện thoại đi qua đây): các trường truyền qua biến môi trường
-  // $NOTIFY_TITLE / $NOTIFY_BODY / $NOTIFY_KIND / $NOTIFY_LEVEL, JSON đầy đủ đồng thời ghi vào stdin.
-  // events lọc tùy chọn: run_end (hoàn thành/dừng) / repeat (lệnh lặp, nghi ngờ vòng lặp rỗng) / budget (ngân sách).
+  // Tùy chọn. Cảnh báo không giám sát, mặc định bật (thông báo Windows / macOS osascript / Linux notify-send).
+  // Cấu hình command thì chuyển sang lệnh tùy chỉnh (push điện thoại đi qua đây): các trường
+  // NOTIFY_TITLE / NOTIFY_BODY / NOTIFY_KIND / NOTIFY_LEVEL truyền qua biến môi trường, JSON đầy đủ đồng thời ghi vào stdin.
+  // Shell Unix dùng $NOTIFY_TITLE; Windows PowerShell dùng $env:NOTIFY_TITLE.
+  // events lọc tùy chọn: run_end / budget / advance_gate / stop_guard /
+  // plan_start / deadlock / worker_failure; bỏ qua thì bật tất cả.
   // "notify": {
   //   "enabled": true,
   //   // Tiêu đề/nội dung có dấu cách và ký tự đặc biệt, phải dùng --data-urlencode, không ghép vào URL path hoặc HTTP header.
   //   // Bark (iOS):         "command": "curl -s --data-urlencode \"title=$NOTIFY_TITLE\" --data-urlencode \"body=$NOTIFY_BODY\" https://api.day.app/<key>"
   //   // ntfy (iOS/Android): "command": "curl -s -G --data-urlencode \"title=$NOTIFY_TITLE\" --data-urlencode \"message=$NOTIFY_BODY\" ntfy.sh/<topic>/publish"
-  //   "events": ["run_end", "repeat", "budget"]
+  //   "events": ["run_end", "budget", "advance_gate", "stop_guard", "plan_start", "deadlock", "worker_failure"]
   // }
+
+  // Tùy chọn. Đặt true để tắt nhắc kiểm tra phiên bản mới lúc khởi động (mặc định bật). Việc kiểm tra chỉ đọc
+  // API công khai của GitHub Releases, kết quả được cache cục bộ 24h; khi có phiên bản mới, màn hình chào/luồng sự kiện
+  // sẽ báo số phiên bản và tóm tắt thay đổi, có nâng cấp hay không luôn do bạn chạy ainovel-cli update quyết định.
+  // "disable_update_check": false
 
   // Tùy chọn. Sinh ảnh khung cho tính năng "Truyện tranh" (/truyentranh).
   // Bỏ mục này = KHÔNG sinh ảnh: đường ống vẫn chạy trọn vẹn và ra trang thật, chỉ là

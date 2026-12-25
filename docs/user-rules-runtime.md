@@ -18,27 +18,26 @@ novel_context inject
 Architect / Writer / Editor / commit kiểm tra dùng chung
 ```
 
-## Trạng thái triển khai (2026-06-28, đã triển khai + sửa lỗ hổng sau review)
+## Trạng thái triển khai (2026-07-19, đã triển khai + sửa lỗ hổng sau review)
 
-Thiết kế này đã được triển khai, `go build` / `go vet` / `go test` trên 24 package đều xanh. Sau một vòng code review đã sửa 4 lỗ hổng (tất cả đã khắc phục): ①Quy tắc prompt khởi động chỉ được hook vào method chết `Host.Start`, entry point thực tế dùng `StartPrepared` nên bị bỏ sót khi tạo snapshot — đã chuyển prompt gốc qua `Plan.RawPrompt` đến hai đường vào quick/cocreate, thống nhất gọi `Host.PrepareUserRules`; ②Ghi snapshot thất bại bị nuốt im — `PrepareUserRules` đã đổi thành: ghi thất bại thì return error dừng mở sách (đường resume giữ nguyên best-effort để tránh đưa vào lỗi mới cho sách cũ); ③Lỗi đọc file rules bị bỏ qua im lặng — `raw.go` đã log lỗi các trường hợp không phải "không tồn tại" (như lỗi quyền truy cập); ④README vẫn hướng dẫn YAML/front matter cũ và link đến file đã xóa — đã viết lại.
+Thiết kế này đã được triển khai, `go build` / `go vet` / `go test` trên 24 package đều xanh. Sau một vòng code review đã sửa 4 lỗ hổng (tất cả đã khắc phục): ①Quy tắc prompt khởi động chỉ được hook vào method chết `Host.Start`, entry point thực tế dùng `StartPrepared` nên bị bỏ sót khi tạo snapshot — đã truyền thẳng prompt gốc từ hai đường vào quick/cocreate, thống nhất gọi `Host.PrepareUserRules`; ②Ghi snapshot thất bại bị nuốt im — `PrepareUserRules` đã đổi thành: ghi thất bại thì return error dừng mở sách (đường resume giữ nguyên best-effort để tránh đưa vào lỗi mới cho sách cũ); ③Lỗi đọc file rules bị bỏ qua im lặng — `raw.go` đã log lỗi các trường hợp không phải "không tồn tại" (như lỗi quyền truy cập); ④README vẫn hướng dẫn YAML/front matter cũ và link đến file đã xóa — đã viết lại.
 
-Triển khai cơ bản khớp với tài liệu này, hai điểm lựa chọn triển khai khác với mô tả chữ được ghi lại dưới đây:
+Triển khai cơ bản khớp với tài liệu này; các lựa chọn triển khai sau khi nâng cấp structured output như sau:
 
-1. **Chuẩn hóa không phải "lời gọi bị ràng buộc bởi provider schema", mà là "chỉ thị JSON trong prompt + xác thực phía Go".**
-   Lý do: Structured output của litellm phụ thuộc từng provider (OpenAI/Gemini hỗ trợ JSONSchema, Anthropic không hỗ trợ),
-   để nhất quán xuyên provider, chuẩn hóa dùng system prompt thỏa thuận hình dạng JSON + phía Go parse/xác thực kiểu/sanitize miền giá trị làm dự phòng,
-   không gửi JSONSchema xuống mô hình. "Ràng buộc schema" trong phần dưới đều theo nghĩa này (xác thực schema phía Go, không phải ràng buộc phía provider).
+1. **Chuẩn hóa chỉ có một bản `Contract.Schema`, không duy trì hai bộ prompt.**
+   Khi mô hình khai báo có hỗ trợ thì gửi JSON Schema nguyên sinh; khi không hỗ trợ hoặc chưa rõ năng lực, tầng hợp đồng thống nhất inject cùng Schema đó vào prompt.
+   Cả hai chế độ đều kiểm lại Schema ở phía Go, sau đó chạy xác thực miền giá trị và nghiệp vụ liên trường.
 2. **Khi giá trị một trường không hợp lệ, hạ cấp xuống "coi trường đó thiếu", không hạ cấp toàn bộ nguồn.**
-   Ví dụ `chapter_words` xuất hiện `min>max`, sanitize loại bỏ trường đó (coi như chưa khai báo), giữ lại các trường hợp lệ khác của nguồn;
+   Ví dụ một trường là chỗ giữ chỗ rỗng hoặc sai kiểu, sanitize loại bỏ trường đó (coi như chưa khai báo), giữ lại các trường hợp lệ khác của nguồn;
    chỉ khi "toàn bộ chuẩn hóa thất bại" (mạng/mô hình/JSON không hợp lệ/parse thất bại) mới hạ cấp toàn bộ nguồn thành raw preferences,
-   đặt `status=degraded`. Như vậy một trường xấu không kéo theo các quy tắc hợp lệ khác của cùng nguồn. Lỗi kỹ thuật vào log,
-   retry có giới hạn 1 lần rồi hạ cấp (`normalizeMaxAttempts=2`).
+   đặt `status=degraded`. Như vậy một trường xấu không kéo theo các quy tắc hợp lệ khác của cùng nguồn. Lỗi đầu ra mà mô hình sửa được sẽ mang theo
+   nguyên nhân chính xác để tiếp tục tự phục hồi, vòng đời do `context` điều khiển; lỗi chấm dứt rõ ràng thì ghi log và hạ cấp theo nguồn.
 
 Vị trí code: `internal/rules` (dữ liệu thuần túy + hợp nhất xác định: snapshot.go / raw.go / types.go), `internal/userrules`
 (LLM chuẩn hóa + điều phối + ghi disk: normalize.go / service.go), `internal/store/user_rules.go` (lưu trữ snapshot),
-`internal/tools/save_user_rules.go` (vỏ công cụ lúc chạy), `assets/prompts/coordinator.md` (phân luồng ba loại).
+`internal/userrules/service.go` (ghi disk quy tắc lúc chạy), `assets/prompts/arbiter-intervention.md` (phân luồng ba loại).
 Quy tắc mặc định hệ thống đã được di chuyển từ `assets/rules/default.md` vào `rules.SystemDefaults()` built-in trong code, đường parse YAML và
-dependency yaml.v3 đã xóa. **Chưa xác minh**: Quy trình đầy đủ mở sách bằng LLM thực / `save_user_rules` lúc chạy (prototype offline của normalizer đã xác minh 10/10).
+dependency yaml.v3 đã xóa. **Chưa xác minh**: Quy trình đầy đủ mở sách bằng LLM thực / hành động rules của Arbiter lúc chạy (prototype offline của normalizer đã xác minh 10/10).
 
 ## Lý Do
 
@@ -64,7 +63,6 @@ Hình dạng giữ đơn giản:
   "status": "ready",
   "structured": {
     "genre": "tiên hiệp",
-    "chapter_words": {"min": 1200, "max": 1600},
     "forbidden_chars": [],
     "forbidden_phrases": ["ở một mức độ nào đó"],
     "fatigue_words": {}
@@ -98,7 +96,7 @@ Quy tắc lâu dài có bốn nguồn đầu vào:
 1. **Prompt khởi động**: Yêu cầu lâu dài người dùng viết lúc mở sách.
 2. **File rules của người dùng**: Sở thích lâu dài cấp toàn cục hoặc theo dự án, đọc dưới dạng ngôn ngữ tự nhiên thông thường.
 3. **Quy tắc mặc định hệ thống**: Baseline máy móc built-in trong code.
-4. **Yêu cầu lâu dài lúc chạy**: Người dùng nói "từ nay trở đi đều như vậy" giữa chừng, qua `save_user_rules` đi vào.
+4. **Yêu cầu lâu dài lúc chạy**: Người dùng nói "từ nay trở đi đều như vậy" giữa chừng, Arbiter trích ra hành động `rules`, Host gọi `AddRuntimeRule`.
 
 Các nguồn đầu vào này không đi thẳng vào prompt của Writer, cũng không được đọc lại nhiều lần trong lúc chạy. Chúng chỉ tham gia chuẩn hóa khi tạo hoặc cập nhật snapshot, kết quả được hợp nhất vào `meta/user_rules.json`.
 
@@ -120,10 +118,9 @@ Hệ thống đọc xong chuẩn hóa thành:
 ```json
 {
   "structured": {
-    "chapter_words": {"min": 1200, "max": 1600},
     "forbidden_phrases": ["ở một mức độ nào đó"]
   },
-  "preferences": "Nhân vật chính lạnh lùng kiềm chế, không thiên vị; ít giải thích, nhiều hành động và đối thoại."
+  "preferences": "Mỗi chương 1200-1600 chữ; nhân vật chính lạnh lùng kiềm chế, không thiên vị; ít giải thích, nhiều hành động và đối thoại."
 }
 ```
 
@@ -172,7 +169,7 @@ Trách nhiệm phía LLM:
 - Chỉ khi người dùng diễn đạt rõ ràng, không mơ hồ thì mới ghi vào `structured`.
 - `forbidden_chars` / `forbidden_phrases` là trường cấp error, phải đặc biệt bảo thủ; chỉ những từ ngữ cấm tường minh như "không được xuất hiện X", "cấm X", "đừng viết X" mới được nâng cấp.
 - `fatigue_words` chỉ nâng cấp khi người dùng cho biết từ và ngưỡng rõ ràng; các yêu cầu không có ngưỡng như "ít dùng ẩn dụ", "đừng quá sách vở", "giảm câu cửa miệng" thì vào `preferences`.
-- `chapter_words` chỉ nâng cấp khi người dùng cho biết khoảng, giới hạn trên, giới hạn dưới hoặc số chữ mục tiêu rõ ràng; yêu cầu mơ hồ như "ngắn thôi", "nhịp độ nhanh hơn" thì vào `preferences`.
+- Ý muốn về số chữ/độ dài (“mỗi chương 3000 chữ”, “ngắn thôi”) một mực vào `preferences`: độ dài chương là quyền cân nhắc ngữ nghĩa về nhịp kể, không kiểm tra máy móc — biến nó thành vạch cứng bằng số sẽ dụ mô hình bơm nước để vượt vạch.
 - Yêu cầu không thể máy móc hóa, không có ngưỡng rõ ràng, phụ thuộc ngữ cảnh đều vào `preferences`.
 
 Nguyên tắc:
@@ -189,13 +186,14 @@ Hậu quả của bỏ sót là sở thích phong cách yếu hơn một chút; 
 Chuẩn hóa là đường tăng cường, không phải điều kiện tiên quyết của sáng tác chính. Mô hình hiểu thất bại, tuyệt đối không được ngăn việc viết sách.
 
 - **Hạ cấp theo nguồn**: Khi một nguồn chuẩn hóa thất bại (mạng / mô hình / JSON không hợp lệ / xác thực schema thất bại), nguồn đó hạ cấp thành raw preferences, không tạo ra `structured`; các nguồn thành công khác vẫn đóng góp `structured` bình thường.
-- **Retry có giới hạn**: Thất bại có thể retry hữu hạn lần (ví dụ 1 lần), vẫn thất bại thì hạ cấp, không retry vô hạn.
+- **Tự phục hồi theo context**: Lỗi request có thể retry, lỗi định dạng/Schema ở chế độ prompt và lỗi xác thực nghiệp vụ được tiếp tục tự phục hồi cho đến khi thành công hoặc `context` kết thúc; không đặt số lần cố định. Vi phạm hợp đồng nguyên sinh, từ chối trả lời, bị cắt cụt, kết thúc lỗi và lỗi request không thể retry thì phơi bày ngay và hạ cấp theo nguồn.
 - **Lỗi kỹ thuật vào log**: JSON / schema / mạng và các lỗi kỹ thuật khác ghi vào log, không vào `working_memory.user_rules`, không dùng làm đầu vào sáng tác.
 - **Đánh dấu snapshot**: Khi bất kỳ nguồn nào bị hạ cấp, snapshot `status=degraded`.
 - **Miễn là ghi được thì tiếp tục**: Miễn là `meta/user_rules.json` có thể ghi vào, sáng tác chính phải tiếp tục.
 - **Chỉ khi ghi disk thất bại mới dừng**: Chỉ khi snapshot không thể ghi vào disk mới dừng, vì lúc đó quá trình chạy tiếp theo không có nguồn dữ liệu ổn định.
 
-Hợp đồng công cụ `save_user_rules` (lúc chạy): Luôn cố gắng hết sức trả về dữ liệu quy tắc; khi normalizer thất bại, lưu snapshot degraded, trả về `status=degraded`, **không ném lỗi kỹ thuật thành tool error cho Coordinator** (nếu không lỗi JSON/schema/mạng sẽ làm ô nhiễm luồng chính, lịch sử dự án đã từng có ô nhiễm loại này dẫn đến vòng lặp chết); chỉ khi ghi disk thất bại và các vấn đề không thể tiếp tục mới trả về tool error.
+Hợp đồng `AddRuntimeRule` (lúc chạy): khi normalizer thất bại thì lưu snapshot degraded,
+không inject lỗi chuẩn hóa (JSON/schema/mạng...) vào luồng sáng tác; chỉ khi ghi disk thất bại mới trả về error.
 
 ## Quy Tắc Mặc Định Hệ Thống
 
@@ -232,8 +230,8 @@ Hạn chế đã biết: `preferences` được sắp xếp theo độ ưu tiên
 
 Chuẩn hóa, hợp nhất, ghi disk là cùng một bộ logic, nhưng có hai bên gọi, phải phân biệt rõ, nếu không sẽ trộn chuẩn bị khởi động vào context sáng tác chính:
 
-- **Mở sách / Làm mới (phía khởi động, xác định)**: Được gọi trực tiếp bởi Host / quy trình khởi động để tạo snapshot ban đầu, không qua Coordinator, không vào Run sáng tác chính. Đây là tác vụ chuẩn bị khởi động xác định.
-- **Cập nhật lúc chạy (công cụ của Coordinator)**: `save_user_rules` là vỏ công cụ runtime, tái sử dụng cùng bộ logic xác thực / hợp nhất / ghi disk, hợp nhất yêu cầu mới không có điểm tiến độ vào snapshot với vai trò `Runtime user update`.
+- **Mở sách / Làm mới (phía khởi động, xác định)**: Được gọi trực tiếp bởi Host / quy trình khởi động để tạo snapshot ban đầu, không vào vòng sáng tác chính. Đây là tác vụ chuẩn bị khởi động xác định.
+- **Cập nhật lúc chạy (hành động phán quyết can thiệp)**: Hành động `rules` mà Arbiter phân loại ra được Host gọi thẳng `userrules.Service.AddRuntimeRule`, tái sử dụng cùng bộ logic xác thực / hợp nhất / ghi disk, hợp nhất yêu cầu mới không có điểm tiến độ vào snapshot với vai trò `Runtime user update`.
 
 (Về triển khai, khuyến nghị tập trung bộ logic này thành một service nội bộ, hai bên gọi dùng chung; tên cụ thể để triển khai quyết định.)
 
@@ -250,7 +248,7 @@ Không làm:
 - Không nuốt im trường không hợp lệ (ghi log và hạ cấp, xem §Thất bại và hạ cấp).
 - Không inject văn bản gốc thẳng vào prompt làm kết quả cuối.
 
-Ví dụ cập nhật lúc chạy: Người dùng nói "từ nay trở đi đều như vậy" (không có điểm tiến độ) → Coordinator gọi `save_user_rules` → Chuẩn hóa yêu cầu đó → Hợp nhất vào snapshot với độ ưu tiên cao nhất theo vai trò `Runtime user update` → Coordinator hiển thị ngắn gọn dựa trên dữ liệu trả về.
+Ví dụ cập nhật lúc chạy: Người dùng nói "từ nay trở đi đều như vậy" (không có điểm tiến độ) → Arbiter phán quyết thành hành động `rules` → Host chuẩn hóa yêu cầu đó qua `AddRuntimeRule` → Hợp nhất vào snapshot với độ ưu tiên cao nhất theo vai trò `Runtime user update` → Hiển thị lại qua luồng sự kiện.
 
 ## Hiển Thị Kết Quả
 
@@ -264,7 +262,7 @@ Mỗi lần tạo hoặc cập nhật snapshot `user_rules`, đều phải hiể
 ```
 
 - Khởi động / Làm mới: Tái sử dụng năng lực log quy tắc khởi động hiện có để in snapshot, không thêm cơ chế mới; trong tình huống đồng sáng tác có thể gộp hiển thị vào bước xác nhận đồng sáng tác.
-- Lúc chạy: Sau khi gọi `save_user_rules`, Coordinator hiển thị ngắn gọn dựa trên dữ liệu thực tế công cụ trả về.
+- Lúc chạy: Sau khi `AddRuntimeRule` thành công thì hiển thị lại qua luồng sự kiện (“Quy tắc viết đã được cập nhật và lưu bền”).
 - Hạ cấp: Khi `status=degraded`, hiển thị nêu rõ nguồn nào chưa parse được, hiện đang chạy với raw preferences, có thể tạo lại snapshot.
 
 Hiển thị không phải cổng phê duyệt lần hai; tác dụng của nó là để người dùng biết hệ thống hiểu thành cái gì, phát hiện sai sót thì có thể tạo lại snapshot.
@@ -279,51 +277,38 @@ working_memory.user_rules
 
 Phân công trách nhiệm:
 
-- Architect: Dùng `chapter_words` để điều chỉnh mật độ cốt truyện mỗi chương và số lượng chương tách ra.
+- Architect: Điều chỉnh mật độ cốt truyện mỗi chương và số lượng chương tách ra theo ý muốn về số chữ trong `preferences`.
 - Writer: Viết theo quy tắc cứng của `structured`, điều chỉnh phong cách theo `preferences`.
 - Editor: Đánh giá theo cùng bộ quy tắc.
 - `commit_chapter`: Dùng `structured` để kiểm tra máy móc và trả về violations.
 
 Writer không tự hiểu lại prompt khởi động gốc, cũng không đọc file rules gốc.
 
-## Phân Loại Can Thiệp: Ba Hướng Đi (save_directive đã loại bỏ)
+## Phân Loại Can Thiệp: Ba Hướng Đi
 
-Yêu cầu viết lâu dài thống nhất đi qua `save_user_rules`, không còn kênh `save_directive` độc lập. Can thiệp lúc chạy theo "muốn đổi gì" chia ba loại:
+Can thiệp lúc chạy theo "muốn đổi gì" chia ba loại:
 
-- **Viết như thế nào** (kỹ thuật viết / phong cách / chất lượng: số chữ, dùng từ, từ cấm, câu chữ, tỷ lệ đối thoại, định dạng tiêu đề, v.v.) → `save_user_rules`, chuẩn hóa hợp nhất vào `meta/user_rules.json`. Ví dụ: "mỗi chương 1500 chữ", "tiêu đề chỉ dùng tiếng Việt", "nhân vật chính tổng thể lạnh lùng kiềm chế", "tỷ lệ đối thoại cao hơn".
+- **Viết như thế nào** (kỹ thuật viết / phong cách / chất lượng: số chữ, dùng từ, từ cấm, câu chữ, tỷ lệ đối thoại, định dạng tiêu đề, v.v.) → hành động `rules` của Arbiter, chuẩn hóa hợp nhất vào `meta/user_rules.json`. Ví dụ: "mỗi chương 1500 chữ", "tiêu đề chỉ dùng tiếng Việt", "nhân vật chính tổng thể lạnh lùng kiềm chế", "tỷ lệ đối thoại cao hơn".
 - **Viết gì** (cốt truyện / cấu trúc / hướng đi nhân vật / độ dài) → architect, ghi vào compass / outline / hồ sơ nhân vật. Ví dụ: "tập này viết nhiều mạch chiến đấu hơn", "từ chương 30 trở đi giọng điệu nhân vật chính chuyển lạnh", "tăng lên 40 chương".
 - **Sửa bản đã viết** (viết lại / chỉnh sửa các chương cụ thể) → editor, xếp vào hàng đợi PendingRewrites.
 
-Tiêu chí: **"Viết như thế nào" → save_user_rules; "Viết gì" → architect; "Sửa bản đã viết" → editor**.
-
-> Trước đây từng có `save_directive` (với điểm neo tiến độ `at_chapter`) tồn tại song song với `save_user_rules`. Thực tế cho thấy hai cái trùng lặp ở sở thích văn bản tự do, còn "có hay không có điểm neo tiến độ" là bài toán phân loại mơ hồ (hầu hết yêu cầu lúc chạy tự nhiên đều là "từ bây giờ trở đi"), chỉ tăng thêm gánh nặng phân loại cho Coordinator và từng gây vấn đề định tuyến. Yêu cầu thực sự gắn với tiến độ cốt truyện lẽ ra nên do architect đảm nhận, vì vậy ngày 2026-06-28 đã xóa `save_directive`. Đây là breaking change có chủ ý: `meta/user_directives.json` còn lại trong sách cũ sẽ không được đọc nữa, không di chuyển, sách vẫn có thể restore và tiếp tục viết, nhưng các sở thích lịch sử trong directive cũ sẽ không còn có hiệu lực.
-
-## Xử Lý Sách Cũ
-
-Sách cũ nếu chưa có `meta/user_rules.json`:
-
-1. Lần khởi động đầu tiên, tạo snapshot lazy dùng prompt khởi động hiện có, file rules của người dùng và quy tắc mặc định hệ thống.
-2. Lưu vào `meta/user_rules.json`.
-3. In hiển thị khởi động, nêu rõ nguồn gốc snapshot.
-
-Các lần chạy sau chỉ đọc snapshot, không còn trượt hành vi do file rules bên ngoài thay đổi. `meta/user_directives.json` phiên bản cũ bị bỏ qua; yêu cầu lịch sử cần giữ lại nên do người dùng nhập lại, đi qua `save_user_rules` ghi vào snapshot mới.
+Tiêu chí: **"Viết như thế nào" → rules; "Viết gì" → architect; "Sửa bản đã viết" → editor**.
 
 ## Các Bước Triển Khai
 
 1. Thêm `meta/user_rules.json` store.
 2. Thêm LLM chuẩn hóa pass độc lập (theo từng nguồn), dùng ràng buộc schema xuất ra `structured/preferences/sources/uncertain` ứng viên.
 3. Thêm hợp nhất xác định phía Go: Theo độ ưu tiên, ghi đè trường và nối văn bản của từng nguồn, tạo snapshot.
-4. Tập trung chuẩn hóa / hợp nhất / ghi disk thành một bộ logic, hai bên gọi dùng chung: Phía khởi động gọi trực tiếp tạo snapshot ban đầu (không qua Coordinator); thêm vỏ công cụ runtime `save_user_rules` tái sử dụng nó (gắn cho Coordinator). Khi thất bại, xử lý theo §Thất bại và hạ cấp: nguồn hạ cấp thành raw preferences, snapshot `status=degraded`, sáng tác chính tiếp tục; `save_user_rules` không ném tool error kỹ thuật cho Coordinator.
+4. Tập trung chuẩn hóa / hợp nhất / ghi disk thành một bộ logic, hai bên gọi dùng chung: Phía khởi động gọi trực tiếp tạo snapshot ban đầu; lúc chạy thì hành động `rules` của phán quyết can thiệp tái sử dụng qua `AddRuntimeRule`. Khi thất bại, xử lý theo §Thất bại và hạ cấp: nguồn hạ cấp thành raw preferences, snapshot `status=degraded`, sáng tác chính tiếp tục.
 5. Di chuyển quy tắc mặc định máy móc hệ thống trong `assets/rules/default.md` hiện tại vào struct built-in trong code hoặc JSON asset, giữ lại comment nguồn gốc ngưỡng; xóa đường parse YAML của rules người dùng, không làm lớp tương thích.
 6. Sau khi đọc file rules không còn inject nội dung trực tiếp thành prompt, mà chuẩn hóa xong hợp nhất vào snapshot `user_rules`.
-7. Sách cũ chưa có snapshot, lần khởi động đầu tiên tạo snapshot lazy và hiển thị nguồn gốc.
-8. `novel_context` chỉ inject `working_memory.user_rules` từ `meta/user_rules.json`.
-9. `commit_chapter` dùng cùng `user_rules.structured` để kiểm tra.
-10. Prompt Coordinator nêu rõ ba loại phân luồng theo "muốn đổi gì": Yêu cầu lâu dài về phong cách / chất lượng viết thì `save_user_rules` trước rồi mới quy hoạch hoặc tiếp tục viết; cốt truyện / cấu trúc / nhân vật / độ dài thì qua architect; chỉnh sửa chương đã viết thì qua editor (xem chi tiết §Phân loại can thiệp: Ba hướng đi).
+7. `novel_context` chỉ inject `working_memory.user_rules` từ `meta/user_rules.json`.
+8. `commit_chapter` dùng cùng `user_rules.structured` để kiểm tra.
+10. Phân loại can thiệp (nay do Arbiter đảm nhận, arbiter-intervention.md) nêu rõ ba loại phân luồng theo "muốn đổi gì": yêu cầu lâu dài về phong cách / chất lượng viết thì đi qua hành động `rules` ghi vào snapshot; cốt truyện / cấu trúc / nhân vật / độ dài thì qua architect; chỉnh sửa chương đã viết thì qua editor (xem chi tiết §Phân loại can thiệp: Ba hướng đi).
 
 ## Tiêu Chí Nghiệm Thu
 
-- Người dùng viết "mỗi chương 1200-1600 chữ" trong prompt khởi động, `novel_context` mà Writer nhận được ở chương đầu tiên phải có `chapter_words`.
+- Người dùng viết "mỗi chương 1200-1600 chữ" trong prompt khởi động, `novel_context` mà Writer nhận được ở chương đầu tiên phải thấy nguyên văn ý muốn này trong `preferences`.
 - File rules chỉ viết ngôn ngữ tự nhiên, cũng có thể chuẩn hóa vào cùng `user_rules` khi tạo snapshot.
 - File rules không cần và không hỗ trợ YAML; tất cả chuẩn hóa theo quy tắc ngôn ngữ tự nhiên.
 - Lúc chạy không còn đọc file rules; chỉ đọc `meta/user_rules.json`.
@@ -332,9 +317,9 @@ Các lần chạy sau chỉ đọc snapshot, không còn trượt hành vi do fi
 - Quy tắc mơ hồ không được nâng cấp thành trường `structured` cấp error.
 - Quy tắc mặc định hệ thống không qua LLM, đi thẳng vào hợp nhất Go.
 - Độ ưu tiên nguồn và ghi đè trường do Go thực hiện xác định, cùng đầu vào cho ra cùng snapshot.
-- Người dùng nói "từ nay trở đi đều như vậy" lúc chạy, qua `save_user_rules` hợp nhất vào snapshot, `novel_context` của các chương tiếp theo phải thấy cập nhật.
+- Người dùng nói "từ nay trở đi đều như vậy" lúc chạy, qua hành động rules của Arbiter hợp nhất vào snapshot, `novel_context` của các chương tiếp theo phải thấy cập nhật.
 - Chuẩn hóa thất bại không ngăn viết sách: Nguồn thất bại hạ cấp thành raw preferences, snapshot `status=degraded`, sáng tác chính tiếp tục; chỉ khi snapshot không ghi được disk mới dừng.
-- `save_user_rules` gặp normalizer thất bại trả về `status=degraded`, không ném tool error kỹ thuật cho Coordinator.
+- Chuẩn hóa thất bại trả về `status=degraded`, không ném lỗi kỹ thuật lên làm ô nhiễm luồng chính.
 - Sau khi tạo hoặc cập nhật snapshot, sẽ hiển thị `structured` / `preferences` / các mục chưa nâng cấp; khi hạ cấp, hiển thị giải thích nguồn bị hạ cấp.
 - Mở sách mới không kế thừa `user_rules` của sách trước.
 - Trường cấu trúc không hợp lệ không bị bỏ qua im: Ghi log và hạ cấp nguồn đó, không ngăn luồng chính.

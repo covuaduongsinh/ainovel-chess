@@ -17,7 +17,7 @@ func TestComputeBelowMinChapters(t *testing.T) {
 }
 
 func TestComputePatterns(t *testing.T) {
-	body := "他不是愤怒，而是恐惧。沉默了几息。像一盏灯。\n正文。\n"
+	body := "他不是愤怒，而是恐惧。沉默了几息。像一盏灯。她眼中闪过慌乱，心头一紧。他觉得这是一种说不出的寒意。\n正文。\n"
 	chapters := make([]string, 6)
 	for i := range chapters {
 		chapters[i] = chapterWith(body)
@@ -27,10 +27,14 @@ func TestComputePatterns(t *testing.T) {
 		t.Fatal("expected stats")
 	}
 	want := map[string]int{
-		"Câu chỉnh sửa 'không phải… mà là…'":            6,
-		"Lượng từ thời gian 'X hơi thở/X thoáng'":       6,
-		"So sánh 'như một/như thể/tựa như/tựa'":          6,
-		"Nhịp im lặng 'im lặng/không nói/không quay đầu'": 6,
+		"Câu chỉnh sửa 'không phải… mà là…'":                         6,
+		"Lượng từ thời gian 'X hơi thở/X thoáng'":                    6,
+		"So sánh 'như một/như thể/tựa như/tựa'":                      6,
+		"Nhịp im lặng 'im lặng/không nói/không quay đầu'":            6,
+		"Mẫu thần thái 'ánh mắt loé/khoé môi nhếch/cắn môi'":         6,
+		"Phản ứng cơ thể 'tim thắt lại/người run/hít ngụm khí lạnh'": 6,
+		"Dấu hiệu suy nghĩ 'thầm nghĩ/nhận ra/cảm thấy'":             6,
+		"Sáo ngữ trừu tượng 'một cảm giác khó tả/ý nghĩa nằm ở'":     6,
 	}
 	for _, p := range s.Patterns {
 		if w, ok := want[p.Name]; ok && p.Total != w {
@@ -40,8 +44,8 @@ func TestComputePatterns(t *testing.T) {
 			t.Errorf("%s per_chapter: got %v want 1.0", p.Name, p.PerChapter)
 		}
 	}
-	if len(s.Patterns) != 4 {
-		t.Errorf("want 4 pattern classes, got %d: %+v", len(s.Patterns), s.Patterns)
+	if len(s.Patterns) != len(want) {
+		t.Errorf("want %d pattern classes, got %d: %+v", len(want), len(s.Patterns), s.Patterns)
 	}
 }
 
@@ -120,14 +124,25 @@ func TestComputeTitleFormats(t *testing.T) {
 	for i := range chapters {
 		chapters[i] = chapterWith("正文。")
 	}
-	// 混用 → 上报
+	// dùng lẫn → báo cáo
 	s := Compute(Input{Chapters: chapters, Titles: []string{"第一章 风起", "云涌", "第3章 雷动"}})
 	if s.TitleFormats == nil || s.TitleFormats.WithPrefix != 2 || s.TitleFormats.WithoutPrefix != 1 {
 		t.Errorf("title formats: %+v", s.TitleFormats)
 	}
-	// 统一 → 不上报
+	// thống nhất → không báo cáo
 	s = Compute(Input{Chapters: chapters, Titles: []string{"风起", "云涌"}})
 	if s.TitleFormats != nil {
 		t.Errorf("uniform titles should not report: %+v", s.TitleFormats)
+	}
+}
+
+func TestComputeTitleFormatsAcceptsCanonicalHeading(t *testing.T) {
+	titles := []string{"# Chương 1: Gió Nổi", "# Gió Nổi", "Chương 3 Gió Nổi", "Gió Nổi", "### 第两百章 风起", "# Gió Nổi"}
+	got := titleFormats(titles)
+	if got == nil || got.WithPrefix != 3 || got.WithoutPrefix != 3 {
+		t.Fatalf("phải thống kê theo số chương trong chính văn, tương thích tiêu đề Markdown và dấu cách do hệ thống sinh: %+v", got)
+	}
+	if got := titleFormats([]string{"# Chương 1: Gió Nổi", "Chương 2 Mây Cuộn", "## CHƯƠNG 3: Sấm Động"}); got != nil {
+		t.Fatalf("khác dấu cách và cấp Markdown không được báo nhầm là dùng lẫn: %+v", got)
 	}
 }

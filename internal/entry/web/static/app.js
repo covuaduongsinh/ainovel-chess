@@ -63,7 +63,6 @@ function handleMessage(msg) {
     case 'event': applyEvent(msg.data); break;
     case 'stream': applyStream(msg.data); break;
     case 'done': toast('Phiên sáng tác đã dừng.'); break;
-    case 'ask_user': showAskUser(msg.data); break;
     case 'cocreate': onCoCreate(msg.data); break;
     case 'progress': onProgress(msg.data); break;
     default: break;
@@ -84,7 +83,7 @@ function isFresh(s) {
 
 function applySnapshot(s) {
   state.snapshot = s;
-  $('novelName').textContent = s.NovelName || 'Chưa có tác phẩm';
+  $('novelName').textContent = s.BookTitle || 'Chưa có tác phẩm';
 
   const badge = $('statusBadge');
   badge.textContent = STATUS_VI[s.StatusLabel] || s.StatusLabel || 'SẴN SÀNG';
@@ -95,12 +94,6 @@ function applySnapshot(s) {
   let cost = '$' + (s.TotalCostUSD || 0).toFixed(2);
   if (s.BudgetLimitUSD > 0) cost += ' / $' + s.BudgetLimitUSD.toFixed(0);
   $('costValue').textContent = cost;
-
-  const pct = Math.round((s.ContextPercent || 0) * 100) / 100;
-  const fill = $('ctxFill');
-  fill.style.width = Math.min(100, pct) + '%';
-  fill.style.background = pct > 85 ? 'var(--err)' : (pct > 70 ? 'var(--warn)' : 'var(--ok)');
-  $('ctxValue').textContent = pct ? pct.toFixed(0) + '%' : '0%';
 
   $('pgChapter').textContent = s.CurrentChapter || 0;
   $('pgDone').textContent = s.CompletedCount || 0;
@@ -130,7 +123,7 @@ function statusClass(s) {
   return '';
 }
 
-const AGENT_VI = { coordinator: 'Điều phối', architect: 'Kiến trúc', writer: 'Người viết', editor: 'Biên tập' };
+const AGENT_VI = { arbiter: 'Phán định', architect: 'Kiến trúc', writer: 'Người viết', editor: 'Biên tập' };
 function renderAgents(agents) {
   const box = $('agents');
   if (!agents.length) { box.innerHTML = '<div class="agent-sub" style="color:var(--dim)">Chưa có hoạt động.</div>'; return; }
@@ -171,7 +164,10 @@ function renderDetail(s) {
   const rows = [];
   const add = (k, v) => { if (v) rows.push(`<div class="detail-row"><div class="dk">${k}</div><div class="dv">${escapeHTML(v)}</div></div>`); };
   add('Phase / Flow', (s.Phase || '-') + (s.Flow ? ' / ' + s.Flow : ''));
+  add('Giới thiệu', s.Synopsis);
   add('Tiền đề', s.Premise);
+  add('Tiến chương', s.AdvanceMode === 'review' ? 'Nghiệm thu từng chương' : 'Tự động');
+  if (s.HasAdvanceHold) add('Đang tạm giữ', s.AdvanceHoldReason);
   add('Định hướng kết (Compass)', s.CompassDirection);
   add('Quy mô ước tính', s.CompassScale);
   add('Commit gần nhất', s.LastCommitSummary);
@@ -250,50 +246,6 @@ function closeModal() { $('overlay').hidden = true; $('modal').innerHTML = ''; }
 $('overlay').addEventListener('click', (e) => {
   if (e.target === $('overlay') && !$('overlay').dataset.locked) closeModal();
 });
-
-// ── AskUser ──
-function showAskUser(d) {
-  $('overlay').dataset.locked = '1';
-  const qs = d.questions || [];
-  const body = qs.map((q, qi) => {
-    const opts = (q.options || []).map((o, oi) => {
-      const type = q.multiSelect ? 'checkbox' : 'radio';
-      return `<label class="opt"><input type="${type}" name="q${qi}" value="${escapeHTML(o.label)}" />
-        <span><span class="opt-label">${escapeHTML(o.label)}</span><span class="opt-desc">${escapeHTML(o.description)}</span></span></label>`;
-    }).join('');
-    return `<div data-q="${qi}" style="margin-bottom:16px">
-      <label style="color:var(--accent);font-weight:600">${escapeHTML(q.header)}</label>
-      <div style="margin:4px 0 8px">${escapeHTML(q.question)}</div>
-      ${opts}
-      <label>Khác (tự nhập)</label>
-      <input type="text" class="ask-custom" placeholder="Tùy chọn khác…" />
-    </div>`;
-  }).join('');
-  openModal(`<h2>AI cần bạn bổ sung thông tin</h2><div class="sub">Chọn phương án phù hợp để định hướng sáng tác.</div>
-    <form id="askForm">${body}
-    <div class="modal-actions">
-      <button type="button" class="btn" id="askSkip">Bỏ qua (AI tự quyết)</button>
-      <button type="submit" class="btn primary">Gửi câu trả lời</button>
-    </div></form>`);
-  const finish = (answers, notes) => {
-    api('/api/answer', { id: d.id, answers, notes }).then(() => { delete $('overlay').dataset.locked; closeModal(); })
-      .catch((e) => toast(e.message, 'err'));
-  };
-  $('askSkip').onclick = () => finish({}, {});
-  $('askForm').onsubmit = (e) => {
-    e.preventDefault();
-    const answers = {}, notes = {};
-    qs.forEach((q, qi) => {
-      const block = e.target.querySelector(`[data-q="${qi}"]`);
-      const checked = Array.from(block.querySelectorAll(`input[name="q${qi}"]:checked`)).map((i) => i.value);
-      const custom = block.querySelector('.ask-custom').value.trim();
-      const vals = checked.slice();
-      if (custom) { vals.push(custom); notes[q.question] = custom; }
-      if (vals.length) answers[q.question] = vals.join('、');
-    });
-    finish(answers, notes);
-  };
-}
 
 // ── Co-create ──
 function openCoCreate(stage) {
@@ -435,6 +387,7 @@ function onProgress(p) {
     // Khởi động thành công thì đóng luôn: việc người dùng muốn xem tiếp là AI viết, không phải
     // một hộp thoại "Hoàn tất" chắn đường. Các job khác (nhập/phỏng tác) vẫn để người dùng tự đóng.
     if (p.job === 'start' && !p.error) return closeModal();
+    if (p.job === 'import') importDecisionButtons(p.stage);
     const title = $('progTitle');
     if (title) title.textContent = p.error ? 'Đã dừng (lỗi)' : 'Hoàn tất';
     const cancel = $('progCancel');
@@ -483,20 +436,81 @@ function openExport() {
 }
 
 function openImport() {
-  openModal(`<h2>Nhập truyện có sẵn</h2><div class="sub">Phản suy tiền đề/nhân vật/đại cương từ một file .txt/.md, rồi viết tiếp.</div>
-    <label>Đường dẫn file truyện</label>
+  openModal(`<h2>Nhập truyện có sẵn</h2><div class="sub">Tách chương, phản suy tiền đề/nhân vật/đại cương từ một file .txt/.md, rồi viết tiếp.</div>
+    <label>Đường dẫn file truyện (để trống nếu muốn tiếp tục lần nhập dở)</label>
     <input type="text" id="imPath" placeholder="vd: D:\\truyen\\tieu-thuyet.txt" />
-    <label>Bắt đầu từ chương (tùy chọn, 0 = từ đầu)</label>
-    <input type="number" id="imFrom" min="0" value="0" />
+    <label>Hướng dẫn tách chương (tùy chọn)</label>
+    <input type="text" id="imGuide" placeholder="vd: Màn chuyển X cũng là một chương riêng" />
+    <label class="opt" style="margin-top:12px"><input type="checkbox" id="imYes" /><span class="opt-label">Tự chấp nhận cách tách chương</span></label>
+    <label class="opt"><input type="checkbox" id="imContinue" /><span class="opt-label">Nhập xong viết tiếp ngay</span></label>
     <div class="modal-actions"><button class="btn" onclick="closeModal()">Hủy</button>
     <button class="btn primary" id="imGo">Nhập</button></div>`);
   $('imGo').onclick = () => {
-    const path = $('imPath').value.trim();
-    if (!path) return toast('Nhập đường dẫn file', 'err');
-    const from = parseInt($('imFrom').value || '0', 10) || 0;
-    api('/api/import', { path, from }).then(() => openProgressModal('Đang nhập truyện'))
-      .catch((e) => toast(e.message, 'err'));
+    startImportJob({
+      path: $('imPath').value.trim(),
+      guidance: $('imGuide').value.trim(),
+      autoConfirm: $('imYes').checked,
+      continueAfter: $('imContinue').checked,
+    });
   };
+}
+
+// Các tùy chọn của lần nhập gần nhất, để các bước xác nhận sau đó không làm mất "viết tiếp ngay".
+let importOpts = {};
+function startImportJob(body) {
+  importOpts = body;
+  openProgressModal('Đang nhập truyện');
+  api('/api/import', body).catch((e) => { closeModal(); toast(e.message, 'err'); });
+}
+
+// Pipeline nhập dừng chờ quyết định: thêm nút tương ứng vào hộp thoại tiến trình.
+function importDecisionButtons(stage) {
+  const bar = document.querySelector('#modal .modal-actions');
+  if (!bar) return;
+  const add = (label, extra) => {
+    const b = document.createElement('button');
+    b.className = 'btn primary';
+    b.textContent = label;
+    b.onclick = () => startImportJob({ continueAfter: importOpts.continueAfter, ...extra });
+    bar.appendChild(b);
+  };
+  if (stage === 'awaiting_confirmation') add('Chấp nhận cách tách', { acceptSegmentation: true });
+  if (stage === 'awaiting_story_status') {
+    add('Truyện còn tiếp', { storyResolution: 'open' });
+    add('Truyện đã kết', { storyResolution: 'closed' });
+  }
+}
+
+// ── Nghiệm thu / mở lại / đồng bộ (mirror /review, /next, /reopen, /sync của TUI) ──
+function openReview() {
+  const s = state.snapshot || {};
+  const review = s.AdvanceMode === 'review';
+  openModal(`<h2>Nghiệm thu chương</h2>
+    <div class="sub">Chế độ hiện tại: <b>${review ? 'nghiệm thu từng chương' : 'tự động'}</b></div>
+    <div class="modal-actions">
+      <button class="btn" id="rvMode">${review ? 'Chuyển sang tự động' : 'Bật nghiệm thu từng chương'}</button>
+      <button class="btn primary" id="rvNext" ${review ? '' : 'disabled'}>Viết chương kế tiếp</button>
+    </div>
+    <label style="margin-top:16px">Chương đã bị sửa bên ngoài ứng dụng</label>
+    <div class="modal-actions">
+      <button class="btn" id="rvCheck">Kiểm tra</button>
+      <button class="btn" id="rvSync">Đồng bộ</button>
+    </div>
+    ${s.Phase === 'complete' ? `<label style="margin-top:16px">Mở lại sách đã hoàn kết (hướng viết tiếp, tùy chọn)</label>
+    <textarea id="rvDirection"></textarea>
+    <div class="modal-actions"><button class="btn" id="rvReopen">Mở lại</button></div>` : ''}
+    <div class="modal-actions"><button class="btn" onclick="closeModal()">Đóng</button></div>`);
+  const run = (path, body, ok) => api(path, body).then((r) => { closeModal(); toast(ok(r), 'ok'); })
+    .catch((e) => toast(e.message, 'err'));
+  $('rvMode').onclick = () => run('/api/advance', { action: review ? 'review_off' : 'review_on' }, () => 'Đã đổi chế độ tiến chương');
+  $('rvNext').onclick = () => run('/api/advance', { action: 'next' }, () => 'Đã cho phép viết chương kế tiếp');
+  $('rvCheck').onclick = () => run('/api/sync', { checkOnly: true }, (r) =>
+    r.chapters && r.chapters.length ? 'Chương bị sửa: ' + r.chapters.join(', ') : 'Không có chương nào bị sửa');
+  $('rvSync').onclick = () => api('/api/sync', {}).then(() => openProgressModal('Đang đồng bộ chương'))
+    .catch((e) => toast(e.message, 'err'));
+  if ($('rvReopen')) {
+    $('rvReopen').onclick = () => run('/api/reopen', { text: $('rvDirection').value.trim() }, () => 'Đã mở lại, bấm Khôi phục để viết tiếp');
+  }
 }
 
 function openSimulate() {
@@ -1172,7 +1186,7 @@ function openModels() {
     });
   }).catch((e) => toast(e.message, 'err'));
 }
-function roleVi(r) { return { default: 'Mặc định', coordinator: 'Điều phối', architect: 'Kiến trúc', writer: 'Người viết', editor: 'Biên tập' }[r] || r; }
+function roleVi(r) { return { default: 'Mặc định', architect: 'Kiến trúc', writer: 'Người viết', editor: 'Biên tập' }[r] || r; }
 
 // ── Actions ──
 function onPrimary() {
@@ -1188,7 +1202,7 @@ function onPrimary() {
     if (!text) return toast('Nhập yêu cầu sáng tác', 'err');
     $('btnPrimary').disabled = true;
     const g = state.grounding || {};
-    // Khởi động là một job: chuẩn hóa hồ sơ + quy tắc là hai cuộc gọi LLM tuần tự trước khi Coordinator
+    // Khởi động là một job: chuẩn hóa hồ sơ + quy tắc là hai cuộc gọi LLM tuần tự trước khi engine
     // chạy, tổng cộng có thể vài phút. Mở hộp thoại tiến trình ngay để người dùng thấy đang tới bước nào
     // và có nút Dừng — trước đây màn hình đứng im cho tới khi request chết với "Failed to fetch".
     api('/api/start', { prompt: text, grounding: !!g.enabled, subject: g.subject || '', sourceText: g.sourceText || '' })
@@ -1232,6 +1246,7 @@ function bindUI() {
       if (cmd === 'audiobook') return openAudiobook();
       if (cmd === 'comic') return openComic();
       if (cmd === 'import') return openImport();
+      if (cmd === 'review') return openReview();
       if (cmd === 'simulate') return openSimulate();
       if (cmd === 'grounding') return openGrounding();
       if (cmd === 'diag') return openDiag();
@@ -1267,3 +1282,4 @@ window.closeModal = closeModal;
 getJSON('/api/meta').then((m) => { document.title = `ainovel ${m.version || ''} — Xưởng sáng tác AI`; }).catch(() => {});
 bindUI();
 connect();
+getJSON('/api/meta').then((m) => { if (m.importHint) toast(m.importHint); }).catch(() => {});

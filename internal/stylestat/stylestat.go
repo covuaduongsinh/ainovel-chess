@@ -1,15 +1,18 @@
-﻿// Package stylestat thực hiện thống kê phong cách toàn bộ tác phẩm từ nội dung đã viết, chỉ xuất ra số liệu thực tế.
+// Package stylestat thực hiện thống kê phong cách toàn bộ tác phẩm từ nội dung đã viết, chỉ xuất ra số liệu thực tế.
 //
 // Động lực: Cửa sổ đánh giá trong arc (~10 chương) tự nhiên mù quáng với các mẫu cố định ở cấp độ toàn tác phẩm ——
 // lỗi câu tic trung bình vài chục lần/chương, cấu trúc kết chương đồng nhất, lặp lại xuyên chương —— mỗi chương
 // xem riêng đều "bình thường", chỉ thống kê toàn tác phẩm mới lộ ra. Thống kê giao cho code
 // (xác định, không ảo giác), phán xét giao cho LLM (editor phán theo số, writer tự tránh dựa vào đó).
+// Compute phục vụ đánh giá offline tính một lần toàn bộ; lúc chạy dùng Tracker duy trì tăng dần theo chương.
 package stylestat
 
 import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/voocel/ainovel-cli/internal/utils"
 )
 
 // minChapters số chương tối thiểu để tạo thống kê — ít hơn thì mẫu quá nhỏ, tần số không có ý nghĩa.
@@ -22,7 +25,7 @@ const phraseWindow = 20
 // bỏ qua khi khai thác cụm từ động (tên nhân vật xuất hiện tự nhiên với tần số cao, không phải vấn đề phong cách).
 type Input struct {
 	Chapters  []string
-	Titles    []string
+	Titles    []string // dòng đầu bản thảo cuối của chương đã hoàn thành, giữ Markdown và số chương; thiếu thì lùi về tiêu đề trong tóm tắt
 	Stopwords []string
 }
 
@@ -79,12 +82,16 @@ var patternDefs = []struct {
 	{"Lượng từ thời gian 'X hơi thở/X thoáng'", regexp.MustCompile(`[一两二三四五六七八九十几数半][息瞬]`)},
 	{"So sánh 'như một/như thể/tựa như/tựa'", regexp.MustCompile(`像一|仿佛|如同|宛如`)},
 	{"Nhịp im lặng 'im lặng/không nói/không quay đầu'", regexp.MustCompile(`沉默了|没有说话|没有回头`)},
+	{"Mẫu thần thái 'ánh mắt loé/khoé môi nhếch/cắn môi'", regexp.MustCompile(`眼[中底]闪过|目光一凝|瞳孔一缩|眼眶微红|嘴角[微轻一]?[勾扬翘]|咬了咬唇|不可置信`)},
+	{"Phản ứng cơ thể 'tim thắt lại/người run/hít ngụm khí lạnh'", regexp.MustCompile(`心头一[紧沉颤]|身子一[颤震僵]|倒吸(?:了)?一口凉气`)},
+	{"Dấu hiệu suy nghĩ 'thầm nghĩ/nhận ra/cảm thấy'", regexp.MustCompile(`心想|意识到|感到|觉得`)},
+	{"Sáo ngữ trừu tượng 'một cảm giác khó tả/ý nghĩa nằm ở'", regexp.MustCompile(`一种说不出的|说不清[的道]|的意义在于|真正的[^。！？\n]{1,10}是`)},
 }
 
 var (
 	sentenceSplit = regexp.MustCompile(`[。！？\n]+`)
 	openingTimeRe = regexp.MustCompile(`夜|清晨|黎明|天亮|醒来|晨光|一整夜`)
-	titlePrefixRe = regexp.MustCompile(`^#{0,2}\s*第[零〇一二三四五六七八九十百千万\d]+章`)
+	titlePrefixRe = regexp.MustCompile(`^#{0,6}\s*(?:(?i:chương)\s*\d+|第\s*[零〇一二三四五六七八九十百千万两\d]+\s*章)`)
 )
 
 // shortEndingRunes dòng cuối không vượt quá số ký tự này được tính là "kết ngắn".
@@ -234,18 +241,13 @@ func repeatedSentences(chapters []string) []SentenceStat {
 	}
 	seen := make(map[string]*rec)
 	for ci, text := range chapters {
-		for _, sent := range sentenceSplit.Split(text, -1) {
-			// Bóc dấu ngoặc bao quanh rồi gộp: cùng một câu thoại có/không có dấu ngoặc mở không nên tính là hai câu khác
-			sent = strings.Trim(strings.TrimSpace(sent), `"""‘’「」『』`)
-			if len([]rune(sent)) < 12 {
-				continue
-			}
+		for sent, count := range chapterSentenceCounts(text) {
 			r := seen[sent]
 			if r == nil {
 				r = &rec{chapters: make(map[int]struct{})}
 				seen[sent] = r
 			}
-			r.count++
+			r.count += count
 			r.chapters[ci] = struct{}{}
 		}
 	}
@@ -255,7 +257,7 @@ func repeatedSentences(chapters []string) []SentenceStat {
 		if len(r.chapters) < 3 {
 			continue
 		}
-		out = append(out, SentenceStat{Text: truncateRunes(sent, 40), Chapters: len(r.chapters), Count: r.count})
+		out = append(out, SentenceStat{Text: utils.TruncateRunes(sent, 40), Chapters: len(r.chapters), Count: r.count})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Count != out[j].Count {
@@ -267,6 +269,11 @@ func repeatedSentences(chapters []string) []SentenceStat {
 		out = out[:5]
 	}
 	return out
+}
+
+// trimWrappedQuotes bóc dấu ngoặc bao quanh: cùng một câu thoại có/không có dấu ngoặc mở không nên tính là hai câu.
+func trimWrappedQuotes(sentence string) string {
+	return strings.Trim(strings.TrimSpace(sentence), `"“”‘’「」『』`)
 }
 
 func endingShape(chapters []string) EndingStat {
@@ -309,7 +316,8 @@ func titleFormats(titles []string) *TitleStat {
 	}
 	t := &TitleStat{}
 	for _, title := range titles {
-		if strings.TrimSpace(title) == "" {
+		title = strings.TrimSpace(title)
+		if title == "" {
 			continue
 		}
 		if titlePrefixRe.MatchString(title) {
@@ -345,14 +353,6 @@ func firstParagraph(text string) string {
 		return line
 	}
 	return ""
-}
-
-func truncateRunes(s string, n int) string {
-	runes := []rune(s)
-	if len(runes) <= n {
-		return s
-	}
-	return string(runes[:n]) + "…"
 }
 
 func round1(f float64) float64 { return float64(int(f*10+0.5)) / 10 }

@@ -1,132 +1,152 @@
 # Kiến trúc runtime của ainovel-cli
 
-> Để LLM viết hoàn chỉnh một cuốn tiểu thuyết trong một lần Run, Host chỉ đảm nhận khởi động / khôi phục / định tuyến / quan sát, quyền quyết định để lại cho mô hình nhiều nhất có thể.
+> Tầng sự kiện xác định, tầng ngữ nghĩa tự chủ: một Engine xác định chạy tuần tự, ba Worker tự chủ, vài hàm Arbiter gọi khi cần, một tầng sự kiện trên hệ thống tệp.
+>
+> 2026-07-12 hoàn tất thay mặt điều khiển: vòng lặp LLM dài của Coordinator nghỉ hưu, Engine (vòng lặp xác định) + Arbiter (hàm phán quyết ngữ nghĩa) tiếp quản. Quyết định thiết kế và ghi chép review xem `docs/engine-arbiter.md`, RFC xem `docs/engine-rfc.md`.
 
 ---
 
 ## 1. Mục tiêu (theo thứ tự ưu tiên)
 
 1. **Ổn định**: Nhập một câu, viết xong toàn bộ tiểu thuyết (200~500 chương) một cách ổn định. Không tự ngắt giữa chừng vì lý do kiến trúc.
-2. **Chất lượng có thể lặp lại**: prompt / tài liệu tham khảo / tiêu chí xét duyệt / chiến lược ngữ cảnh có thể điều chỉnh độc lập, không ảnh hưởng kiến trúc.
+2. **Chất lượng có thể lặp lại**: prompt / tài liệu tham khảo / tiêu chí xét duyệt / chiến lược ngữ cảnh có thể điều chỉnh độc lập, không kéo theo kiến trúc.
 3. **Có thể khôi phục**: Sau khi crash, mất mạng, tạm dừng, có thể tiếp tục từ checkpoint gần nhất.
-4. **Có thể quan sát**: Tiến độ, sản phẩm, thời gian của mỗi chương mỗi bước đều có thể tra cứu.
+4. **Có thể quan sát**: Tiến độ, sản phẩm, thời gian của mỗi chương mỗi bước đều tra cứu được.
 
-"Ổn định" là tiền đề, "chất lượng" là tầng trên. Mọi quyết định kiến trúc đều ưu tiên phục vụ tính ổn định.
+"Ổn định" là tiền đề, "chất lượng" là tầng trên. Mọi quyết định kiến trúc ưu tiên phục vụ tính ổn định.
 
 ---
 
 ## 2. Nguyên tắc cốt lõi
 
-### 2.1 LLM điều khiển sáng tác và phán xét, Host điều khiển định tuyến quy trình
+### 2.1 Phép chia ba: quyết định về đúng chỗ theo bản chất
 
-Không gian quyết định của agent chuyên biệt là đóng: biểu đồ luồng cố định, phân nhánh có giới hạn, dựa trên sự kiện. Hai loại quyết định đi qua các phương tiện khác nhau:
+- **Chuyển trạng thái liệt kê được → mã**. "Viết xong một chương thì phân cho ai" là đọc sự kiện tra bảng: hàm thuần `flow.Route` + test đặc tả vét cạn hàng vạn tổ hợp, tỷ lệ lỗi tiệm cận 0, không tốn LLM.
+- **Phán đoán ngữ nghĩa có biên rõ → hàm LLM (Arbiter)**. Chọn planner, phân loại can thiệp người dùng, lối ra khi thất bại/bế tắc: sự kiện vào, quyết định có cấu trúc ra, kiểm tra máy móc làm dự phòng, mỗi lần phán quyết ghi đĩa để phát lại được.
+- **Sáng tác mở → vòng lặp LLM (Worker)**. Trong phạm vi một chương, một lần xét duyệt, một lần lập kế hoạch, architect/writer/editor hoàn toàn tự chủ.
 
-- **Sáng tác và phán xét** (ngữ nghĩa/chất lượng/hiểu ý định) → LLM. Năng lực phán xét của Writer/Editor/Architect/Coordinator hưởng lợi tuyến tính theo nâng cấp mô hình
-- **Định tuyến quy trình** (đọc sự kiện tra bảng) → Code. `flow.Router` là hàm thuần túy + unit test, tỷ lệ lỗi tiệm cận 0
+Hai mặt phẳng đối xứng là kỷ luật xuyên suốt — mọi điểm quyết định mới sau này đều theo hình dạng này, không phát minh mô thức mới:
 
-Host không gọi trực tiếp SubAgent, mà tại ranh giới đồng bộ khi công cụ `subagent` / `reopen_book` của Coordinator trả về thành công, Flow Router tính toán lệnh và đưa vào lượt tiếp theo của run hiện tại thông qua `coordinator.Steer("[Host ra lệnh]…")`. `FollowUp` chỉ được xả ra sau khi agent tự nhiên nhàn rỗi, không thể đảm nhận định tuyến quy trình chính.
+```
+Mặt xác định:   flow.LoadState   → flow.Route     → Instruction   (test đặc tả vét cạn)
+Mặt ngữ nghĩa:  arbiter.Collect* → arbiter.Decide* → XxxDecision   (decisions.jsonl + hồi quy eval)
+              └── thu thập sự kiện (IO) ──┘└── lõi (phát lại offline được) ──┘└── Engine thực thi ──┘
+```
 
 ### 2.2 Công cụ là giao diện duy nhất của tầng sự kiện
 
-Tất cả tương tác với hệ thống tệp, Progress, Checkpoint đều được thực hiện qua công cụ. **Công cụ ghi bắt buộc ba bước nguyên tử**: artifact ghi xuống đĩa + Progress tiến lên + Checkpoint nối thêm, hoàn thành trong mutex. Chạy lại cùng một công cụ cho kết quả giống nhau hoặc bỏ qua trực tiếp (digest idempotent).
+Mọi tương tác với hệ thống tệp, Progress, Checkpoint đều qua công cụ. Từng tệp được thay thế nguyên tử bằng `temp + fsync + rename`; việc ghi tuần tự nhiều tệp không tự nhận là giao dịch cơ sở dữ liệu: commit chương dùng Saga `PendingCommit` lưu bền, ghi cấu trúc dùng phát lại lũy đẳng tất định và phơi bày thất bại tường minh. Mỗi bước phải kiểm lỗi; chỉ luồng đã lưu bền ý định khôi phục mới được hứa khôi phục đúng payload gốc qua các lần khởi động.
 
 ### 2.3 Tầng quan sát chỉ quan sát
 
-UI, chẩn đoán, nhật ký sự kiện đều là consumer thụ động được chiếu ra từ luồng sự kiện / artifact chỉ đọc. Đọc sự kiện, không tạo ra sự kiện, không ảnh hưởng luồng điều khiển.
+UI, chẩn đoán, nhật ký sự kiện đều là consumer thụ động được chiếu từ luồng sự kiện / artifact chỉ đọc. Đọc sự kiện, không tạo sự kiện, không ảnh hưởng luồng điều khiển.
 
-**`internal/diag` là subsystem khả quan sát duy nhất của engine** — cơ sở hạ tầng hàng đầu, nhưng không phải cốt lõi sản phẩm (cốt lõi là engine sáng tác ở §6; không có diag vẫn viết tiểu thuyết được). Nó đọc chéo hầu hết artifact + session + log + checkpoint, đảm nhận hai vai: ① **Chẩn đoán chất lượng sáng tác** (quy tắc → Finding, báo cáo trên màn hình `/diag`); ② **Gỡ lỗi runtime + xuất khử nhạy cảm** (lột phần khung hành vi khỏi nội dung chính + tổng hợp vòng lặp → `meta/diag-export.md` ghi đè, để người dùng dán vào issue; người bảo trì không có dữ liệu `output/` cục bộ vẫn có thể xác định vòng lặp chết/vấn đề ngắt quãng).
+Dữ liệu quan sát chia nghiêm ngặt ba tầng: `agentcore.ProgressPayload` là tầng truyền tải, văn bản lỗi phải trọn vẹn và không chứa chính sách cắt của UI; `host.Event.Summary` là ngữ nghĩa hiển thị ngắn, `Detail` là chẩn đoán đầy đủ; log tệp ưu tiên ghi `Detail` đầy đủ, TUI chỉ đọc `Summary` và cắt theo chiều rộng terminal ở lúc render cuối. Logger tệp do `Host` giữ: lấy giấy thuê độc quyền thư mục tiểu thuyết trước, rồi lập phiên log, sau đó mới lắp ráp Store, mô hình và Engine; như vậy vừa không vượt được độc chiếm một cuốn, vừa phủ được log của cả lắp ráp lẫn đóng. "Log đầy đủ" nghĩa là chuỗi lỗi, tham số sai nguyên bản và metadata vòng đời không bị mất, chứ không phải chép lại chính văn đã sinh thành công vào `tui.log`; nội dung lớn vẫn do artifact của Store và `meta/sessions` mang.
 
-**Kỷ luật quan sát viên (không thể nới lỏng)**: diag có thể chẩn đoán, có thể đề xuất, nhưng **không bao giờ tự tay làm** — không tự động sửa chữa, không tiếp tục chạy, không thay đổi luồng. Nó càng mạnh, càng có người muốn nó "tiện tay sửa luôn", càng phải giữ vững điều này, nếu không sẽ rơi vào cái bẫy đã bị xóa như idleResume / StallDetector (xem §10.5, §10.14). Cấu trúc đối ngoại (như `RuntimeCapture`) cần được duy trì như hợp đồng cơ sở hạ tầng, không tùy tiện thay đổi trường.
+**`internal/diag` là phân hệ khả quan sát duy nhất của engine** — hạ tầng hỗ trợ hạng nhất, nhưng không phải cốt lõi sản phẩm. Nó đọc chéo hầu hết artifact + session + log + checkpoint, đảm nhận hai việc: ① **chẩn đoán chất lượng sáng tác** (quy tắc → Finding, báo cáo trên màn hình `/diag`); ② **gỡ lỗi runtime + xuất khử nhạy cảm** (lột chính văn chỉ giữ khung hành vi + tổng hợp vòng lặp → `meta/diag-export.md` ghi đè).
+
+**Kỷ luật quan sát viên (không được nới)**: diag được chẩn đoán, được đề xuất, nhưng **không bao giờ tự làm** — không tự sửa, không chạy tiếp, không đổi luồng (bài học lịch sử xem §10 mục 5).
 
 ### 2.4 Tầng sự kiện phẳng
 
 Chỉ có ba loại sự kiện:
 
-- **Progress** — chỉ số tiến độ (đang viết chương mấy, danh sách chờ viết lại)
-- **Checkpoint** — bản ghi tiến hành cấp bước (plan / draft / commit / review / arc_summary)
-- **Artifact** — nội dung chương, dàn ý, nhân vật, tóm tắt và các sản phẩm khác
+- **Progress** — chỉ mục tiến độ (viết đến chương mấy, danh sách chờ viết lại)
+- **Checkpoint** — ghi nhận tiến triển cấp bước (plan / draft / commit / review / arc_summary)
+- **Artifact** — chính văn chương, đại cương, nhân vật, tóm tắt...
 
-Không giới thiệu các khái niệm trừu tượng như WorkflowInstance / TaskInstance / Command / Dispatcher.
+Không đưa vào các trừu tượng WorkflowInstance / TaskInstance / Command. Sự kiện phụ cần lưu bền (kho phản hồi dàn ý, kiểm toán phán quyết) cũng là jsonl phẳng, mỗi thứ có đúng một bên sản xuất và một bên tiêu thụ; view dựng lại được từ bản ghi chương thì không ghi đĩa trùng.
 
-### 2.5 Ba nguyên tắc sắt
+### 2.5 Bốn thiết luật
 
-**Nguyên tắc sắt 1: Công cụ chỉ trả về sự kiện, không trả lệnh điều phối chéo**. `commit_chapter` trả về các trường có cấu trúc như `arc_end_reached` / `next_skeleton_arc`; không nhúng chuỗi lệnh kiểu `[hệ thống]`. Trường `next_step` trong subagent là hướng dẫn inline về sự kiện ("tôi vừa lưu plan, bước tiếp theo là draft"), không vi phạm — xem §6.4.
+**Thiết luật một: công cụ chỉ trả sự kiện, không trả chỉ thị xuyên điều phối**. `commit_chapter` trả các trường có cấu trúc như `arc_end` / `needs_expansion`; không kèm chuỗi chỉ thị kiểu `[Hệ thống]`. Trường `next_step` bên trong subagent là chỉ dẫn nội tuyến trình bày sự kiện ("vừa lưu plan, bước kế là draft"), không tính là vi phạm — xem §6.3.
 
-**Nguyên tắc sắt 2: Định tuyến quy trình do Flow Router đảm nhận**. `Route(state) → *Instruction` trong `internal/host/flow/router.go` là hàm thuần túy; Host kích hoạt `Dispatch` tại ranh giới đồng bộ của chuỗi thực thi công cụ Coordinator, dùng `Steer` đặt `[Host ra lệnh]` vào đầu vào lượt tiếp theo của run hiện tại. Trả về nil nghĩa là "tình huống phán xét, để LLM tự chủ". **Kênh lệnh không im lặng**: Khi Route liên tục tính ra cùng một lệnh (có nghĩa trạng thái không tiến sau lần gửi trước), Dispatcher gửi lại với thực tế "lần thứ N ra lệnh" thay vì âm thầm bỏ qua — "kết quả định tuyến lặp lại" là sự kiện chỉ Host có thể quan sát, im lặng sẽ khiến Coordinator rơi vào mâu thuẫn kép "không có lệnh thì không được hành động / StopGuard không cho dừng". Không đặt ngưỡng, không ngắt mạch, cách thoát khỏi bế tắc do LLM phán xét.
+**Thiết luật hai: định tuyến quy trình do Flow Router đảm nhận, thực thi do Engine đảm nhận**. `Route(state) → *Instruction` trong `internal/flow/router.go` là hàm thuần (được test đặc tả vét cạn hàng vạn tổ hợp ghim chặt); mỗi vòng Engine đọc sự kiện từ store, Route suy ra chỉ thị, rồi **chạy thẳng Worker theo kiểu lập trình** (`subagent.Runner.Run`, tham số/kết quả/chuỗi lỗi có kiểu), không có tầng chuyển tiếp công cụ LLM. Trả nil nghĩa là tình huống ngữ nghĩa (khép sách/chờ can thiệp) hoặc dừng tự nhiên. **Bế tắc có giới hạn tường minh** (RFC §5): sau vòng trước Route vẫn sinh cùng `Agent+Task` tức là hậu điều kiện định tuyến chưa thỏa; 3 lần thì tham vấn Arbiter, 5 lần ngắt cứng và tạm dừng. Checkpoint trung gian bên trong Worker không đặt lại bộ đếm, Engine tính xác định không cho quay không vô hạn.
 
-**Nguyên tắc sắt 3: Coordinator không thể kết thúc lượt vật lý, trừ khi Phase=Complete**. StopGuard tại tầng agentcore chặn `end_turn` và chèn user message; chặn liên tiếp 5 lần sẽ nâng cấp lên terminate. Ba subagent (architect / writer / editor) mỗi cái có `CheckpointDeltaGuard` riêng.
+**Thiết luật ba: phán quyết ngữ nghĩa đi qua Arbiter, mỗi lần phán quyết ghi đĩa**. Chọn planner lúc khởi động, phân loại can thiệp người dùng, lối ra khi thất bại/bế tắc được phán bằng hàm Decide theo tình huống trong `internal/arbiter`: sự kiện vào, quyết định có cấu trúc ra, kiểm tra máy móc làm dự phòng, kiểm toán decisions.jsonl (phát lại offline để hồi quy được). Ba Worker giữ `CheckpointDeltaGuard` riêng (lan can sự kiện: sản phẩm chưa ghi đĩa thì không được kết thúc).
+
+**Thiết luật bốn: viết cứng cái biên, không viết cứng phán đoán ngữ nghĩa không liệt kê được**. Mã chỉ cố định các bất biến chứng minh được (quyền hạn, giai đoạn, thứ tự, lũy đẳng, toàn vẹn cấu trúc) và cung cấp cho mô hình đầy đủ sự kiện cùng không gian thao tác rộng; các vấn đề mở như đánh đổi sáng tác, phán đoán chất lượng, kế hoạch thích ứng với chính văn thế nào phải để Worker / Arbiter. Cấm dùng từ khóa, ngưỡng điểm, enum độ lệch hay bảng quy tắc thay cho sự hiểu của mô hình, cũng cấm thu hẹp không gian quyết định hợp lệ vì sợ mô hình sai. Trước khi thêm quy tắc mã phải chứng minh không gian quyết định là đóng và kết quả kiểm chứng máy móc được; nếu không thì nên cải thiện ngữ cảnh và khả năng biểu đạt của công cụ, để lợi ích nâng cấp mô hình đến được mà không phải sửa vỏ.
 
 ---
 
 ## 3. Toàn cảnh kiến trúc
 
 ```
-[Entry: TUI / headless]
+[Entry: TUI / Web / headless]
         │ prompt / steer
-[Host vỏ mỏng]
-   ├── observer        sự kiện → chiếu UI/log
-   ├── flow.Dispatcher ranh giới công cụ đồng bộ → Route(state) → Steer
-   └── usage / quản lý mô hình
-        │
-[Coordinator (LLM, MaxTurns=100_000)]
-   ├── Phán xét lúc khởi động architect_short / long
-   ├── Nhận [Host ra lệnh] → tạo subagent tool_call
-   └── Nhận [người dùng can thiệp] → tự chủ phán xét
-        │
-[architect / writer / editor SubAgent (mỗi cái có run + context + mô hình độc lập)]
+[Vỏ Host]
+   ├── observer            chuyển tiếp tiến độ Worker + sự kiện phân công của Engine → chiếu UI/log
+   ├── engine              vòng lặp xác định: LoadState → Route → kiểm tiền đề → chạy Worker → biên lính canh
+   ├── đường can thiệp      Steer/Continue → phán quyết Arbiter → thực thi hành động (ngay / commit ở biên)
+   └── usage / ngân sách / điểm dừng / quản lý mô hình
+        │ gọi subagent.Runner.Run theo kiểu lập trình (tiến độ chuyển tiếp qua ToolProgress trong ctx)
+[architect_short/long · writer · editor] (mỗi vai có run + context + mô hình riêng)
         │ gọi công cụ
 [Tools]  novel_context · read_chapter · plan_chapter · draft_chapter · edit_chapter
          check_consistency · commit_chapter · save_review · save_arc_summary
          save_volume_summary · save_foundation
-        │ ba bước nguyên tử
+        │ nguyên tử từng tệp + phát lại lũy đẳng (commit dùng Saga lưu bền)
 [Store: hệ thống tệp (tmp + rename)]
-   Progress · Checkpoints · Outline · Drafts · Summaries · Characters · World · Signals
+   Progress · Checkpoints · Outline · Drafts · Summaries · Characters · World
+   · Signals · Decisions (kiểm toán phán quyết) · kho phản hồi · ghi chép vi phạm
 ```
 
 | Tầng | Làm gì | Không làm gì |
 |---|---|---|
-| Entry | Hiển thị, nhận đầu vào | Quyết định nghiệp vụ |
-| Host | Khởi động/khôi phục/can thiệp/chiếu sự kiện/định tuyến Flow | Vượt qua Coordinator gọi thẳng SubAgent; ghi trạng thái |
-| Coordinator | Thực hiện lệnh Host, phán xét Steer của người dùng, khởi động chọn người lập kế hoạch | Tự quyết bước tiếp theo mỗi chương; ghi tệp |
-| Agents | Suy nghĩ, viết lách, xét duyệt | Đọc ghi trực tiếp Store |
-| Tools | IO nguyên tử + checkpoint + idempotent | Lệnh điều phối chéo subagent |
+| Entry | Trình bày, nhận đầu vào | Quyết định nghiệp vụ |
+| Host/Engine | Vòng đời, thực thi Route, chạy Worker, biên lính canh, điều phối can thiệp | Phán đoán văn chương; ghi sự kiện sáng tác (hành động đổi trạng thái điều khiển đi qua lõi công cụ) |
+| Arbiter | Phán quyết ngữ nghĩa (quyết định có cấu trúc) | Tự sáng tác; thực hiện hành động |
+| Workers | Suy nghĩ, viết, duyệt | Đọc ghi Store trực tiếp (bắt buộc qua công cụ) |
+| Tools | IO nguyên tử từng tệp + lỗi tường minh + lũy đẳng; commit dùng Saga | Chỉ thị điều phối xuyên subagent |
 | Store | Ghi xuống hệ thống tệp | Logic nghiệp vụ |
 
-Phụ thuộc một chiều: `entry → host → agents → tools → store → domain`. `tools/` không tham chiếu `agents/host/`, `host/` không tham chiếu trực tiếp `tools/store/`. Module độc lập ngang: `errs/` có thể được tham chiếu bởi bất kỳ tầng nào, `diag/` đăng ký luồng sự kiện host + chỉ đọc `store/`.
+Phụ thuộc một chiều: `entry → host → agents/arbiter → tools → store → domain`; `flow` là gói chính sách thuần ở tầng cao (trên store, dưới host). Độc lập theo chiều ngang: `errs/` tầng nào cũng tham chiếu được, `diag/` đăng ký luồng sự kiện host + chỉ đọc `store/`.
 
 ---
 
 ## 4. Mô hình dữ liệu
 
-### 4.1 Progress (`internal/domain/runtime.go`)
+### 4.1 BookMetadata và Progress
+
+`BookMetadata` là nguồn sự kiện duy nhất cho tên sách và giới thiệu dành cho độc giả, lưu bền tại `meta/book.json`; `book.md` chỉ là bản chiếu cho người đọc. Premise không lưu lại tên sách, Progress cũng không mang thông tin tác phẩm.
+
+```go
+type BookMetadata struct {
+    Title    string
+    Synopsis string
+}
+```
+
+Progress (`internal/domain/runtime.go`) chỉ ghi trạng thái vận hành:
 
 ```go
 type Progress struct {
-    NovelName         string
     Phase             Phase           // init / premise / outline / writing / complete
     CurrentChapter    int
     TotalChapters     int
     CompletedChapters []int
     TotalWordCount    int
     ChapterWordCounts map[int]int
-    InProgressChapter int             // chương đang được viết
+    InProgressChapter int             // chương đang viết
     Flow              FlowState       // writing / reviewing / rewriting / polishing / steering
     PendingRewrites   []int
     StrandHistory     []string        // chuỗi dominant_strand
     HookHistory       []string        // chuỗi hook_type
-    CurrentVolume, CurrentArc int     // phân tầng tác phẩm dài
+    CurrentVolume, CurrentArc int     // phân tầng truyện dài
     Layered           bool
 }
 ```
 
-Logic điều khiển chỉ đọc các trường sự kiện trên, không phụ thuộc vào bất kỳ "timestamp cập nhật" nào — thông tin thời gian được mang bởi `OccurredAt` của checkpoint.
+Logic điều khiển chỉ đọc các trường sự kiện trên, không phụ thuộc "thời điểm cập nhật" nào — thông tin thời gian do `OccurredAt` của checkpoint mang.
+
+RunMeta (`meta/run.json`) mang **ý định vận hành của người dùng** (không phải sự kiện sáng tác): PlanningTier, PlanStart (phán quyết khởi động được cố định, căn cứ duy nhất để khôi phục khi crash ở giai đoạn lập kế hoạch), PendingSteer (bảo vệ crash cho can thiệp, slot một lượt đang bay), AdvanceMode / AdvancePermitChapter (chính sách nghiệm thu từng chương và giấy phép chương chính xác), AdvanceHold (tạm dừng một lần do can thiệp ký). `RunMeta.Init` giữ nguyên mọi trường ý định qua các lần khởi động.
 
 ### 4.2 Checkpoint (`internal/domain/checkpoint.go`)
 
 ```go
 type Scope      struct { Kind ScopeKind; Chapter, Volume, Arc int }
 type Checkpoint struct {
-    Seq        int64       // tăng đơn điệu
+    Seq        int64       // tự tăng đơn điệu
     Scope      Scope       // chapter / arc / volume / global
     Step       string      // plan / draft / commit / review / arc_summary / ...
     Artifact   string
@@ -135,13 +155,28 @@ type Checkpoint struct {
 }
 ```
 
-Lưu trữ: `meta/checkpoints.jsonl`, chỉ nối thêm. Ghi trùng cùng `Scope+Step+Digest` được coi là idempotent, không tạo dòng mới.
+Lưu trữ: `meta/checkpoints.jsonl`, chỉ nối thêm. Ghi lặp cùng `Scope+Step+Digest` được coi là lũy đẳng, không sinh dòng mới.
 
-### 4.3 Artifact và Signals
+### 4.3 Artifact và sự kiện phụ
 
-Artifact nằm trong `store/outline.go` `drafts.go` `summaries.go` `characters.go` `world.go` — mỗi loại sản phẩm đều có thể được checkpoint tham chiếu.
+Artifact nằm ở `store/outline.go` `drafts.go` `summaries.go` `characters.go` `world.go`.
 
-Signals: `PendingCommit` (khôi phục khi commit bị ngắt) / `PendingSteer` (can thiệp người dùng trong khi tắt máy). Đọc khi khởi động/khôi phục, không đọc khi đang chạy.
+- **Signals**: `PendingCommit` (khôi phục commit bị gián đoạn). Đọc lúc khởi động/khôi phục, không đọc lúc chạy.
+- **Decisions** (`meta/decisions.jsonl`): bản ghi kiểm toán mỗi lần phán quyết của Arbiter (facts+input+decision), phát lại offline được; **không phải nguồn dữ liệu khôi phục** (khôi phục chỉ dựa Progress/Checkpoint/RunMeta).
+- **Sự kiện thế giới tăng dần**: dòng thời gian và biến đổi trạng thái nhân vật được nối thêm vào `timeline.jsonl` và `meta/state_changes.jsonl`; trong process duy trì chỉ mục khử trùng, commit bình thường chỉ ghi phần tăng của chương. Mảng JSON bản cũ được di chuyển ở lần nối kế theo giao thức lũy đẳng "ghi nguyên tử nhật ký mới trước, xóa tệp cũ sau"; `timeline.md` là hình chiếu cho người đọc, dựng lại được.
+- **Kho phản hồi dàn ý** (`meta/outline_feedback.jsonl`): phản hồi thông thường của writer được tiêu thụ ở thao tác cấu trúc kế tiếp; nếu bản sửa chính văn từ bên ngoài ảnh hưởng cốt truyện thì ưu tiên giao architect trước khi viết tiếp, xử lý xong thì xóa.
+- **View vi phạm máy móc**: `novel_context(chapter=N)` tính tại chỗ từ chính văn đã tiếp nhận của chương và `user_rules` hiện tại, cho editor tiêu thụ; không duy trì công cụ riêng có thể lệch với chính văn hoặc quy tắc.
+
+### 4.4 Đại cương phân tầng và hội tụ khi hoàn thành (tập kết)
+
+Lập kế hoạch cuộn (neo la bàn + khung tập + mở rộng cung theo nhu cầu) giải quyết "mở và lăn", nhưng biến "khi nào kết" từ một con số thành phán quyết mở ở cuối mỗi tập — sự hội tụ khi hoàn thành phải được thiết kế tường minh, nếu không sẽ xuất hiện hai loại bế tắc: sổ sách viết hết mà truyện không khép được (vòng chết viết tiếp vượt biên, đã sửa bằng dự phòng cấu trúc) và truyện kể xong mà sổ không cho dừng (estimated_scale đánh giá cao + ngưỡng hoàn thành bác cứng → bơm nước hoặc ngắt).
+
+**Tập kết là khái niệm hạng nhất của sự hội tụ**, hoàn thành = một lần phán hướng + một đoạn trượt tất định:
+
+- **Tuyên bố (LLM phán ngữ nghĩa)**: cuối tập architect chọn một trong ba — append_volume (tiếp tục) / append_volume kèm `"final": true` (tập kết) / complete_book (điều kiện đã thỏa ngay lúc này). estimated_scale trong phán định hoàn thành là **bằng chứng chứ không phải quyền phủ quyết**.
+- **Thực thi (mã tra sự kiện)**: sự kiện tập kết = `domain.FinaleVolume`. Cấu trúc tập cuối viết xong (`layeredStructurallyComplete`) **và đủ bộ ba kết tập (xét duyệt cung / tóm tắt cung / tóm tắt tập)** thì tự MarkComplete — việc hoàn thành không chen trước cổng chất lượng của editor. Sách chưa tuyên bố vẫn đi `layeredBookComplete` cấp chất lượng (phục bút + mạch dài về 0).
+- **Giải trừ (suy từ dữ liệu, không có công cụ hoàn tác)**: tuyên bố rồi lại nối thêm tập mới không đánh dấu → trạng thái khép tự giải trừ. Trạng thái luôn suy được từ layered_outline.
+- **Phân công phán định hoàn thành**: cuối tập, nhánh Route số 10 phân architect_long đi qua danh sách phán định hoàn thành — quyền phán hoàn thành thuộc architect (một Worker), không ở mặt điều khiển.
 
 ---
 
@@ -151,242 +186,237 @@ Công cụ là điểm tương tác duy nhất giữa tầng sự kiện và Age
 
 ### 5.1 Công cụ đọc
 
-`novel_context(scope)` / `read_chapter(n)` — có thể gọi bất kỳ lúc nào, không phụ thuộc trạng thái tiền đề, dữ liệu trả về đủ để LLM quyết định độc lập.
+`novel_context(scope)` / `read_chapter(n)` — gọi lúc nào cũng được, không phụ thuộc trạng thái tiền đề, trả đủ dữ liệu để LLM quyết định độc lập. `novel_context(chapter=N)` còn inject vi phạm máy móc của chương đó (nếu có); đường architect inject tóm tắt cung của tập đã xong/tập hiện tại, snapshot nhân vật, kho phản hồi dàn ý và trạng thái foundation. Tổng quan lập kế hoạch truyện dài chỉ mang chương của cung hiện tại, các tập/cung còn lại giữ khung cấu trúc; khi đọc chính xác bằng `novel_context(volume=V, arc=A)`, cung đã mở trả chi tiết chương, cung chưa mở trả mục tiêu khung. Khi mở cung, nội dung đã xảy ra là sự thật, khung chỉ là kế hoạch; Architect dùng `expand_next_arc` để sửa đồng bộ title/goal của cung khung kế và mở rộng chương, vị trí đích do hệ thống xác định.
 
-### 5.2 Công cụ ghi (ba bước nguyên tử)
+### 5.2 Công cụ ghi (nguyên tử từng tệp + ngữ nghĩa khôi phục phân cấp)
 
-Mỗi lần gọi thành công phải: artifact ghi xuống đĩa → Progress tiến lên → checkpoint nối thêm. Ba bước hoàn thành trong mutex.
+Ghi từng tệp là nguyên tử; các bước nhiều tệp không hứa nguyên tử kiểu cơ sở dữ liệu. Commit thường và commit làm lại của `commit_chapter` dùng chung `PendingCommit`, tiến theo "ý định đầy đủ → artifact/trạng thái → Progress → checkpoint → xóa ý định"; khôi phục chỉ dùng payload chuẩn tắc và snapshot chính văn đã ghi lần đầu, cấm dùng tham số mô hình sinh lại sau khởi động hay draft đã bị ghi đè. Các thao tác cấu trúc như `expand_next_arc` / `append_volume` không có ý định lưu bền, chỉ hứa phát lại lũy đẳng cùng tham số, sửa view dẫn xuất và trả lỗi tường minh.
 
 | Công cụ | Artifact | Step |
 |---|---|---|
+| `save_book` | meta/book.json + book.md | book |
 | `plan_chapter` | drafts/chXX.plan.json | plan |
 | `draft_chapter` | drafts/chXX.draft.md | draft |
 | `edit_chapter` | drafts/chXX.draft.md | edit |
-| `check_consistency` | không có (chỉ đọc, trả về inline) | consistency_check |
-| `commit_chapter` | chapters/chXX.md + Progress | commit |
+| `check_consistency` | không có (chỉ đọc, trả inline) | consistency_check |
+| `commit_chapter` | chapters/chXX.md + Progress (+ kho phản hồi/ghi chép vi phạm best-effort) | commit |
 | `save_review` | reviews/chXX.json (global là chXX-global.json) | review |
+| `save_review_check` | recheck.result trong bản xét duyệt gốc | review_check |
 | `save_arc_summary` | summaries/arc-vNNaNN.json | arc_summary |
 | `save_volume_summary` | summaries/vol-vNN.json | volume_summary |
-| `save_foundation` | foundation/*.json | premise / outline / layered_outline / characters / world_rules / expand_arc / append_volume / update_compass / complete_book |
+| `save_foundation` | foundation/*.json (append_volume/update_compass thành công là tiêu thụ kho phản hồi) | premise / outline / layered_outline / characters / world_rules / append_volume / update_compass / complete_book |
+| `expand_next_arc` | layered_outline.json (thành công là tiêu thụ kho phản hồi) | Hệ thống định vị cung khung kế; mô hình chỉ nộp title / goal / chapters |
 
-`commit_chapter` đảm nhận phát hiện kết thúc cung/tập/toàn bộ sách, trả về 19 trường sự kiện (`arc_end` / `needs_expansion` / `book_complete` v.v.; khi bật kiểm tra quy tắc cơ học còn thêm `rule_violations`). `save_review` đảm nhận nâng cấp verdict (cổng thẻ điểm, hợp đồng missed → rewrite). Logic từng nằm rải rác ở tầng policy nay đã được cố định bên trong công cụ.
+`commit_chapter` đảm nhận phát hiện hoàn thành cung/tập/cả sách, trả sự kiện có cấu trúc; `save_review` không phán theo ngưỡng văn chương, chỉ kiểm sự kiện xét duyệt và ánh xạ nguyên tử verdict của Editor thành Flow và hàng đợi làm lại.
+`accept` không được đồng thời chứa `critical/error`; tổ hợp mâu thuẫn sẽ yêu cầu Editor sửa kết luận hoặc mức nghiêm trọng, không tự sửa `requires_change` hay mở rộng phạm vi làm lại.
 
-`edit_chapter` là lớp bao mỏng của `agentcore.EditTool`, kiểm tra quyền sở hữu đảm bảo chương đã hoàn thành phải có trong `PendingRewrites` mới được chỉnh sửa.
+`save_review` tự thu `basis` từ các bản ghi chương đã tiếp nhận, lưu theo chương `chapter / revision / content_sha256`:
+xét duyệt một chương phủ chương đó, xét duyệt cung phủ cung đó, xét duyệt toàn cục phủ các chương đã xong tính đến điểm cuối xét duyệt.
+`save_review_check` lưu riêng phiên bản rà lại của chương đã sửa tại `recheck.result.basis`; thử lại việc lưu thì dùng snapshot gốc.
+Phiên bản chỉ để truy vết kiểm toán, không inject vào ngữ cảnh mô hình, cũng không tham gia `HasArcReview`, định tuyến hay phán đoán tự xét lại.
+Xét duyệt cũ và rà soát cũ thiếu `basis` nghĩa là phiên bản không rõ, không truy bổ; khi lưu mới mà bản ghi tiếp nhận thiếu hoặc hỏng thì báo lỗi.
+
+Chính văn đổi do làm lại nội bộ sẽ vô hiệu hóa tóm tắt, snapshot nhân vật và quy tắc phong cách của **cung đó** cùng tóm tắt tập chứa nó trước khi ghi đè bản chốt;
+cung/tập khác giữ nguyên, đổi chỉ tiêu đề và định dạng dòng không kích hoạt dựng lại. Việc vô hiệu đi theo giao thức khôi phục `PendingCommit`,
+sau khi hàng đợi làm lại và lượt rà một lần hoàn tất, các định tuyến tổng hợp sẵn có dựng lại artifact thiếu, không xóa xét duyệt gốc hay khởi động lại cả vòng chấm.
+Xét duyệt gốc ghi phiên bản sau sửa qua `revised_chapters`, chỗ sửa không được `recheck.result.basis` cùng phiên bản phủ thì trong chẩn đoán
+đánh dấu rõ là chưa rà lại; hoàn thành sách nghĩa là việc viết và tổng hợp kết thúc, không có nghĩa các chỗ sửa này đã được nghiệm thu lại.
+Cả tự hoàn thành lẫn `complete_book` tường minh đều chờ dựng lại tổng hợp xong; mở lại sách vẫn kết theo cấu trúc trọn vẹn, tránh mạch dài cũ chặn.
+Quy tắc phong cách cung được lưu thêm ở `meta/style_rules/vNNaNN.json`, dựng lại cung cũ chỉ cập nhật quy tắc cung đó, không đè quy tắc hiện hành của cung sau,
+thử lại việc lưu vẫn đối chiếu artifact của cung đó và giữ bảo vệ chống ghi đè khi nội dung khác.
+
+Xét duyệt mới chỉ nối thêm yêu cầu làm lại: giữ thứ tự và lý do sẵn có của `PendingRewrites`, khử trùng rồi nối chương mới, không được ngầm hủy nhiệm vụ chưa xong.
+Xét duyệt đạt cũng không xóa hàng đợi cũ; chỉ khi thật sự hoàn thành chương tương ứng hoặc hủy tường minh mới ra khỏi hàng.
+
+Việc làm lại chính văn do xét duyệt được đăng ký vào `recheck.chapters` của bản xét duyệt gốc trước khi ghi đè bản chốt; chỉ sửa tiêu đề thì không đăng ký.
+Khi cả lô `PendingRewrites` cạn, Router phân một lượt rà định hướng trước khi tóm tắt và viết tiếp: chỉ đọc lại chương đã sửa,
+đối chiếu các vấn đề xét duyệt gốc yêu cầu sửa, lưu kết luận qua `save_review_check`, không chấm lại toàn bộ.
+Có `recheck.result` là không tự rà lại nữa; mục chưa giải quyết giữ số thứ tự vấn đề gốc và bằng chứng chính văn hiện tại, chẩn đoán hiện cảnh báo,
+không thêm vòng làm lại kế. Trạng thái rà được lưu bền trong bản xét duyệt gốc, khởi động lại dùng tiếp; khi còn chờ rà không được đánh dấu hoàn thành cả sách sớm.
+Việc kiểm sự kiện không đảo ngược xuyên chương và tiến triển xuyên cung gộp vào xét duyệt của Editor sẵn có; vấn đề tóm lược và kết quả rà của xét duyệt gần nhất được truyền theo
+ngữ cảnh Architect hiện có, hấp thụ khi mở cung/nối tập tự nhiên, không phân thêm nhiệm vụ kiểm tra.
+
+`edit_chapter` là lớp bọc mỏng của `agentcore.EditTool`, chỉ cho sửa chương đã hoàn thành và nằm trong `PendingRewrites`; bản nháp đầu của chương mới phải ghi đè cả chương qua `draft_chapter(mode="write")`.
 
 ### 5.3 Phân tầng lỗi
 
 | Loại lỗi | Tầng xử lý | Hành động |
 |---|---|---|
-| Timeout mạng / streaming EOF | Tools | Thử lại 3 lần |
-| provider 429/503 | litellm | Failover sang provider dự phòng |
-| Xác thực / mô hình không tồn tại | Tools | Ném lỗi terminal |
-| Thiếu artifact tiền đề | Tools | Ném lỗi conflict, LLM gọi `novel_context` rồi thử lại |
-| Tham số công cụ không hợp lệ | Tools | Ném lỗi validation, LLM sửa tham số |
-| MaxTurns cạn kiệt | agentcore | Run kết thúc, Host gửi done |
-| Tin nhắn LLM không hợp lệ (thinking-only stop v.v.) | agentcore (`llm/litellm.go` `convertMessages`) | Dự phòng khi vào stack + lọc khi ra; Host không nhận biết |
-| Phản hồi streaming rỗng / suy nghĩ lâu | litellm (`StreamIdleTimeout=5min`) | watchdog kích hoạt thử lại |
+| Timeout mạng / EOF streaming | Tools | Thử lại 3 lần |
+| provider 429/503 | litellm | failover sang provider dự phòng |
+| Xác thực / mô hình không tồn tại | Tools | terminal đẩy lên |
+| Thiếu artifact tiền đề | Tools | conflict đẩy lên, LLM gọi `novel_context` rồi thử lại |
+| Tham số công cụ sai | Tools | validation đẩy lên, LLM sửa tham số |
+| retryable (stream-idle...) | tầng subagent | MaxRetries=7 thử lại tại chỗ, không ra khỏi Worker |
+| Worker thất bại (guard leo thang/hard_stop...) | Engine | Lỗi xác định tạm dừng ngay; còn lại thử lại cùng chỉ thị một lần → Arbiter phán retry/reroute/abort |
+| Bế tắc (cùng chỉ thị định tuyến tái hiện liên tiếp) | Engine | 3 lần tham vấn Arbiter, 5 lần ngắt cứng và tạm dừng |
+| Phản hồi streaming rỗng / suy nghĩ dài | litellm (`StreamIdleTimeout=5min`) | watchdog kích hoạt thử lại |
 
-### 5.4 Idempotent
+### 5.4 Lũy đẳng
 
-Trước khi thực hiện, mỗi công cụ ghi kiểm tra checkpoint: nếu `Step+Digest` của checkpoint mới nhất trong scope hiện tại giống với lần này, trả về sản phẩm đã có ngay. LLM có thể thử lại thoải mái, không tạo ra chương trùng lặp hay sai lệch tiến độ.
+Trước khi thực hiện, mỗi công cụ ghi kiểm checkpoint: nếu `Step+Digest` của checkpoint mới nhất trong scope hiện tại giống lần này thì trả ngay sản phẩm đã có. Thử lại và phân công lặp sau khi khôi phục crash đều an toàn — đây cũng là nền tảng để mô hình khôi phục của Engine (đọc store chạy tiếp) đứng vững.
 
 ---
 
-## 6. Lắp ráp Agent
+## 6. Lắp ráp Worker
 
-> Về lý thuyết một Prompt siêu lớn + một Agent chạy xong cả cuốn sách là khả thi, nhưng ba điều sẽ cản trở tính ổn định: **bùng nổ ngữ cảnh** (200 chương dù nén mạnh cũng suy giảm), **nhiễu trách nhiệm** (lập kế hoạch chặt chẽ / viết lách tưởng tượng / xét duyệt phê bình trong cùng một prompt làm nhạt lẫn nhau), **mất lợi nhuận mô hình dị cấu** (lập kế hoạch dùng Opus, viết lách dùng Sonnet, xét duyệt dùng Pro, chọn mô hình độc lập là không gian tối ưu chi phí/chất lượng đáng kể cho tác phẩm dài). Cấu trúc đa agent vì vậy là cần thiết.
+> Một Prompt siêu lớn + một Agent chạy hết một cuốn sách về lý thuyết là làm được, nhưng ba điều cản trở ổn định: **bùng nổ ngữ cảnh** (200 chương nén mạnh mấy cũng thoái hóa), **nhiễu trách nhiệm** (lập kế hoạch cần chặt chẽ / viết cần tưởng tượng / xét duyệt cần phê phán, trộn chung một prompt thì loãng nhau), **mất lợi ích dị cấu mô hình** (chọn mô hình riêng cho lập kế hoạch/viết/duyệt là dư địa tối ưu chi phí/chất lượng đáng kể). Nên cần cấu trúc nhiều Worker.
 
-### 6.1 Coordinator
+### 6.1 Lắp ráp và chạy
 
-Trình điều khiển vòng lặp chính duy nhất. Được lắp ráp trong `internal/agents/build.go`:
+`agents.BuildWorkers` (`internal/agents/build.go`) lắp ba loại Worker thành một `subagent.Runner`: Engine gọi thẳng `Run(agent, task)`, mỗi lần là một `agentcore.AgentLoop` trọn vẹn (context riêng, mô hình riêng, retry riêng). Toàn bộ phần lắp có hiệu lực một lần: mô hình theo vai + failover, prompt cache key (#seq tăng mỗi spawn), ThinkingLevel, UsageRecorder/SessionLogger (OnMessage), ContextManagerFactory của Writer (dựng lại cửa sổ khi đổi /model), RestorePack, StopGuardFactory, StopAfterTools.
 
-```go
-agent := agentcore.NewAgent(
-    agentcore.WithModel(coordinatorModel),
-    agentcore.WithSystemPrompt(bundle.Prompts.Coordinator),
-    agentcore.WithTools(subagentTool, contextTool),
-    agentcore.WithMaxTurns(100_000),
-    agentcore.WithToolsAreIdempotent(true),
-    agentcore.WithMaxToolErrors(0),  // subagent không ngắt mạch
-    agentcore.WithMaxRetries(subagentMaxRetries),
-    agentcore.WithContextManager(...),
-    agentcore.WithStopGuard(reminder.NewStopGuard(store, nil)),
-    agentcore.WithToolGate(completePhaseGate(store)),  // phase=complete chặn cứng gửi subagent
-)
-```
-
-Trách nhiệm: Khởi động chọn người lập kế hoạch → vòng lặp bổ sung kế hoạch → nhận `[Host ra lệnh]` tạo ngay `subagent` tool_call → xử lý `[người dùng can thiệp]` tự chủ phán xét → xuất tóm tắt sau khi `book_complete=true`.
-
-Không làm: Ghi tệp, đọc trực tiếp Progress (dùng novel_context), tự quyết bước tiếp theo khi lệnh Host đến.
-
-> **Tại sao không xóa Coordinator để Host gọi trực tiếp subagent?** Trông có vẻ "gọn" hơn, nhưng sẽ mất bốn thứ: (1) Quyết định "làm gì tiếp theo" được giữ ở tầng LLM, mô hình nâng cấp trực tiếp có lợi; (2) Phán xét mềm về verdict xét duyệt (accept/polish/rewrite + phạm vi ảnh hưởng) được rút ra khỏi code Go; (3) Đánh giá tác động của Steer người dùng giao cho mô hình — một câu "động cơ nhân vật phụ cần rõ ràng hơn" nên viết lại những chương nào, Coordinator có thể phán xét, hard-code ở Host thì không; (4) Các nhánh bất thường (phản hồi dàn ý từ writer, editor phát hiện lỗ hổng thế giới quan) do mô hình tự xử lý, tránh viết state machine Go cho từng nhánh. **Xóa Coordinator bằng với đặt cược từ "mô hình ngày càng mạnh" sang "code Go của tôi ngày càng mạnh" — đây không phải cược tốt**.
-
-### 6.2 Cấu trúc subagent và mô hình dị cấu
+Tiến độ Worker được chiếu từ hai loại sự kiện: sự kiện thô của `AgentLoop` định biên vòng đời phản hồi mô hình, `ToolProgress` chuyển tiếp việc chạy công cụ, chính văn streaming, thinking, retry và context. Việc mô hình sinh tham số công cụ tính cho MODEL, chỉ khi thật sự vào `ToolExecStart` mới tính cho TOOL.
 
 ```
-Coordinator (1 agent run, MaxTurns=100_000)
-    ↓ subagent()
-architect_short/long  ·  writer  ·  editor
-    ↓ gọi công cụ
-Store (phương tiện cộng tác, subagent không giao tiếp trực tiếp với nhau)
+Engine ── Runner.Run(agent, task) ──▶ architect_short/long · writer · editor
+                                          │ gọi công cụ
+                                        Store (phương tiện cộng tác, Worker không giao tiếp trực tiếp)
 ```
 
-Số lượt của subagent được tính độc lập (agentcore gốc), không chiếm quota 100_000 lượt của Coordinator. Các subagent giao tiếp qua artifact có cấu trúc trong Store, Coordinator chỉ truyền "mô tả nhiệm vụ" không truyền nội dung.
+`bootstrap.ModelSet` hỗ trợ mô hình theo vai: architect/writer/editor cấu hình độc lập + provider failover. Writer chạy Sonnet thay vì Opus trên truyện dài 200 chương có thể tiết kiệm một bậc độ lớn chi phí. Arbiter dùng thống nhất mô hình Default (tính phí qua usageTrackedModel), hiện chưa mở cấu hình vai riêng.
 
-`bootstrap.ModelSet` hỗ trợ mô hình theo vai: coordinator/architect/writer/editor mỗi cái cấu hình độc lập + failover provider. Writer chạy Sonnet thay vì Opus trong tác phẩm 200 chương có thể tiết kiệm chi phí một bậc độ lớn.
+### 6.2 Ba chế độ cộng tác
 
-### 6.3 Ba chế độ cộng tác
+Worker không giao tiếp trực tiếp, mọi thông tin chảy qua artifact có cấu trúc trong Store:
 
-Các subagent không giao tiếp trực tiếp, tất cả luồng thông tin đi qua artifact có cấu trúc trong Store. Ba chế độ bao phủ toàn bộ quy trình làm việc của hệ thống:
+**Mô thức A · bàn giao tuần tự (xương sống)**: Route phân Architect lập kế hoạch → Writer chương 1..N → Editor xét duyệt cuối cung → Writer viết lại. "Kế tiếp phân cho ai" ở mỗi bước do Route suy từ sự kiện.
 
-**Chế độ A · Chuyển giao nối tiếp (luồng chính)**: Coordinator → Architect lập kế hoạch → Writer chương 1..N → Editor xét duyệt cuối cung → Writer viết lại. Chế độ phổ biến nhất, Coordinator dùng `novel_context` tra trạng thái hiện tại để quyết định gọi ai tiếp theo.
+**Mô thức B · vòng phản hồi**: Writer báo độ lệch dàn ý khi commit → kho phản hồi ghi đĩa (chỉ sách phân tầng) → thao tác cấu trúc kế của Architect tham khảo qua novel_context → thao tác thành công là tiêu thụ và xóa. Writer không gọi thẳng Architect, phản hồi đi qua tầng sự kiện.
 
-**Chế độ B · Phản hồi xét duyệt (vòng kín)**: Writer phát hiện dàn ý lệch trong khi phác thảo → giá trị trả về của `commit_chapter` mang trường `writer_feedback` → Coordinator thấy phản hồi phán xét có nâng cấp thành gọi architect điều chỉnh dàn ý không. Writer không gọi trực tiếp Architect, phản hồi được gửi lại Coordinator qua trường có cấu trúc.
+**Mô thức C · mở khung (lập kế hoạch cuộn)**: sau commit, sự kiện cho thấy cung kế còn là khung → Route (hoặc precheck của Engine) phân architect_long mở rộng → Writer viết tiếp. Năng lực "lập kế hoạch cuộn" của truyện dài chính là vòng kín này.
 
-**Chế độ C · Mở rộng khung (lập kế hoạch cuộn)**: `commit_chapter` phát hiện cung tiếp theo vẫn còn là khung → trả về `arc_end_reached + next_skeleton_arc` → Flow Router gửi lệnh → Coordinator gọi architect_long mở rộng cung tiếp theo chi tiết → Writer tiếp tục. Khả năng "lập kế hoạch cuộn" của tác phẩm dài chính là vòng kín này thực hiện.
+### 6.3 Ràng buộc quy trình Worker bằng mã (không dựa nạng prompt)
 
-### 6.4 Ràng buộc code cho quy trình subagent (không dựa vào nạng prompt)
+> Quy trình writer thời đầu dựa vào ràng buộc "tiến hành đúng theo thứ tự sau" trong `writer.md`. LLM thường vi phạm — bỏ qua plan draft luôn, viết chính văn vào khung chat mà không ghi đĩa. **Ràng buộc quy trình bằng prompt không ổn định**, mô hình nâng cấp còn có thể khiến nó "không tuân thủ một cách sáng tạo".
 
-> Giai đoạn đầu quy trình writer dựa vào ràng buộc "nghiêm ngặt theo thứ tự sau" trong `writer.md`. LLM thường vi phạm — bỏ qua plan đi thẳng vào draft, nói thêm một đoạn sau commit tiêu tốn token, chỉ viết nội dung trong chat không lưu xuống đĩa. **Ràng buộc quy trình bằng prompt không ổn định**, mạnh hay yếu hoàn toàn phụ thuộc vào mức độ "nghe lời" của mô hình lúc đó, thậm chí nâng cấp mô hình có thể khiến nó "sáng tạo mà không tuân thủ".
+Bốn tầng ràng buộc mã (đồng thời có hiệu lực):
 
-Bốn lớp ràng buộc code (cùng lúc có hiệu lực):
-
-| Lớp | Vị trí | Tác dụng |
+| Tầng | Điểm đặt | Tác dụng |
 |---|---|---|
-| `StopAfterTools` / `StopAfterToolResult` | `agents/build.go` SubAgentConfig | Công cụ quan trọng thành công thì end_turn thoát subagent run. Writer khi `commit_chapter` kích hoạt thì dừng (`StopAfterTools`); Công cụ `save_arc_summary`/`save_volume_summary` của Editor và kết thúc cung/tập của Architect đi qua `StopAfterToolResult`. `save_review` của Editor không dừng cứng — nếu dừng sẽ cắt ngang run tóm tắt cung qua StopGuard, kết thúc giao cho `NewEditorStopGuard` |
-| `CheckpointDeltaGuard` | `host/reminder/subagent_guards.go` | Lấy baseline checkpoint làm ranh giới, trước khi kết thúc lượt này phải thấy checkpoint mới của bước tương ứng, nếu không từ chối `end_turn`; chặn liên tục 3 lần nâng cấp terminate (dự phòng vòng lặp chết mô hình yếu) |
-| `next_step` inline trong công cụ | Trường giá trị trả về của từng công cụ | Mỗi sự kiện tự mang "gợi ý bước tiếp theo". Ví dụ `plan_chapter` trả về `next_step: "gọi ngay draft_chapter..."`. LLM thấy sự kiện là biết bước tiếp theo, không cần quay lại system prompt tìm kiếm |
-| Kiểm tra quyền sở hữu/tiền đề trong công cụ | `edit_chapter` `commit_chapter` v.v. | Chặn vật lý ở tầng dữ liệu: `edit_chapter` từ chối sửa chương đã hoàn thành không có trong `PendingRewrites`; `commit_chapter` từ chối commit rỗng khi bản nháp == bản cuối; `ConcurrencySafe=false` ngăn race condition đồng thời |
+| `StopAfterTools` / `StopAfterToolResult` | SubAgentConfig trong `agents/build.go` | Công cụ then chốt thành công là thoát Worker run (thoát ở trạng thái cuối vẫn hỏi StopGuard, xem test hợp đồng). Writer trúng `commit_chapter` là dừng; `save_review`/`save_review_check`/`save_arc_summary`/`save_volume_summary` của Editor và việc kết cung/tập của Architect đi qua `StopAfterToolResult` |
+| `CheckpointDeltaGuard` | `agents/guard/subagent_guards.go` | Lấy checkpoint baseline làm ranh, trước khi kết thúc lượt phải thấy checkpoint mới của step tương ứng, nếu không thì từ chối `end_turn`; chặn liên tiếp 3 lần thì leo thang terminate (dự phòng vòng chết của mô hình yếu). Guard của Editor nhận biết nhiệm vụ: được phân làm tóm tắt mà chỉ rà lại thì không tính là xong |
+| `next_step` nội tuyến trong công cụ | trường trong giá trị trả về của công cụ | Mỗi sự kiện kèm "gợi ý bước kế", LLM thấy sự kiện là biết bước kế |
+| Kiểm quyền sở hữu/tiền đề trong công cụ | `edit_chapter` `commit_chapter`... | Chặn vật lý ở tầng dữ liệu: sửa định điểm bản nháp đầu, sửa chương đã xong không nằm trong hàng đợi, commit rỗng đều bị từ chối, `ConcurrencySafe=false` ngăn tranh chấp đồng thời |
 
-writer.md trong kiến trúc mới chỉ đảm nhận: hướng dẫn chất lượng viết lách, mô hình nhận thức tiếp tục từ điểm ngắt, giải thích hợp đồng chương. **Không còn điều phối quy trình** — khi LLM bỏ qua bước, prompt sẽ không giải cứu, code sẽ làm. architect / editor cũng có bốn lớp ràng buộc tương tự trong các công cụ/Guard riêng.
+writer.md chỉ đảm nhận: giao thức thực thi, mô hình nhận thức tiếp tục sau gián đoạn, đọc khế ước chương; tiêu chuẩn viết nằm ở tầng văn phong (điền placeholder `{{VOICE}}`, người dùng ghi đè được, xem `docs/voice-layer.md`). **Đây chính là tiền đề để dám mở tầng văn phong cho người dùng: bất biến nằm ở tầng công cụ, prompt sửa thoải mái cũng không hỏng máy trạng thái.**
 
-> Về nguyên tắc sắt 1: `next_step` là trình bày sự kiện inline trong công cụ ("tôi vừa lưu plan"), không phải điều phối quy trình được Host chèn qua nhiều cuộc gọi. Điều phối chéo subagent ở tầng Coordinator vẫn nghiêm ngặt đi qua Flow Router → Steer.
+### 6.4 Phụ thuộc agentcore
 
-### 6.5 Phụ thuộc agentcore
+`../agentcore` là thư viện Agent chung của chính dự án (liên kết bằng go.work). Các primitive Engine dùng: `subagent.Runner.Run` (gọi thẳng theo kiểu lập trình, kết quả và chuỗi lỗi có kiểu — phân loại như `errors.Is(err, subagent.ErrUnknownAgent)` không phụ thuộc câu chữ lỗi), `ToolProgress` trong ctx (chuyển tiếp sự kiện), `subagent.Config`, `StopGuard`/`StopAfterTools`. `subagent.Tool` chỉ dành cho host cần phơi Runner cho mô hình qua `Runner.AsTool()`, AINovel không đi qua tầng này.
 
-`../agentcore` là thư viện Agent chung của dự án này (liên kết qua go.work). Tất cả các primitive mà kiến trúc mới sử dụng đều đã tồn tại: `Prompt` / `Inject` / `Steer` / `Subscribe` / `WithMaxTurns` / `WithStopGuard` / `WithToolGate` / `WithMiddlewares` / `SubAgentConfig` / `WithContextManager`.
+**Biên sửa đổi**: được vào agentcore — chiến lược ContextManager mới, adapter provider mới, loại sự kiện mới; không vào agentcore — mô hình nghiệp vụ và công cụ nghiệp vụ. Tiêu chí: giả sử sau này agentcore được coding agent / agent chăm sóc khách hàng dùng, năng lực mới còn có ý nghĩa ở đó thì mới được vào. **Cấm viết bản vá dự phòng ở tầng ứng dụng** — thiếu năng lực thì sửa thẳng thượng nguồn.
 
-**Ranh giới chỉnh sửa**:
+**Test hợp đồng** (`internal/agents/agentcore_contract_test.go`, 6 cái, đều chạy qua `Runner.Run`): ghim các hành vi framework mà dự án phụ thuộc thành khẳng định thực thi được (thoát trạng thái cuối có hỏi StopGuard, Error/Aborted không chạm guard, chuỗi lỗi Escalate khớp được bằng `errors.Is`, `ErrUnknownAgent` có kiểu của `Run`, tiến độ lỗi công cụ đầy đủ và là văn bản thuần). **Trước khi bump agentcore phải xanh toàn bộ** — comment sẽ lỗi thời, test thì không (kỷ luật này đã một lần bắt được giả định mất hiệu lực và tiết kiệm một workaround).
 
-- Có thể vào agentcore: chiến lược ContextManager mới, adapter provider mới, loại sự kiện mới, mẫu chèn tin nhắn chung
-- Không vào agentcore: mô hình nghiệp vụ như Progress/Checkpoint/Scope, công cụ nghiệp vụ như novel_context/commit_chapter, quy tắc nghiệp vụ như phát hiện kết thúc cung/cổng xét duyệt
+### 6.5 Prompt cache
 
-Tiêu chí phán xét: Giả sử agentcore trong tương lai sẽ được coding agent / customer service agent sử dụng, tính năng mới thêm vào vẫn có ý nghĩa trong bối cảnh đó mới được phép vào. **Cấm viết bản vá dự phòng ở tầng ứng dụng** (proxy, wrapper, monkey patch) — thiếu tính năng thì trực tiếp vào agentcore sửa.
+Đòn bẩy chi phí thứ hai khi chạy dài (thứ nhất là chọn mô hình). Bản giảng giải đầy đủ xem `docs/prompt-cache-design.md`. Phân công ba tầng: **litellm chỉ dịch giao thức**, **agentcore quyết định đặt cache và danh tính**, **ainovel đấu nối bằng một dòng cấu hình**.
 
-**Tính năng cố tình không dùng** (tránh nhầm lẫn):
+Tiền đề của lợi ích cache là **byte tiền tố request ổn định**, được ba kỷ luật bảo đảm (đều ở agentcore):
 
-- `Agent.TaskRuntime() / Tasks() / StopTask()` — trình quản lý tác vụ nền tích hợp sẵn của agentcore (fire-and-forget background subagent). Kiến trúc mới tất cả các cuộc gọi subagent đều là đồng bộ foreground, **không sử dụng**
-- `Agent.Steer(msg)` — kênh lệnh quy trình của `flow.Dispatcher`, dùng để đưa `[Host ra lệnh]` vào Coordinator run đang chạy; phải kích hoạt tại ranh giới công cụ đồng bộ, đảm bảo đến sau kết quả công cụ, trước lần gọi mô hình tiếp theo
-- `Agent.FollowUp(msg)` — kênh tin nhắn theo dõi sau nhàn rỗi, không dùng cho Flow Router; nó chỉ được xả ra khi agent sắp dừng tự nhiên, dùng để ra lệnh quy trình chính sẽ khiến lệnh đến trễ
-- `Agent.Inject(msg)` / `InjectContext` — cổng vào can thiệp người dùng/bên ngoài: ghi vào hàng đợi steering khi đang chạy, tự động khôi phục run khi nhàn rỗi và có thể tiếp tục; `Steer(text)` của Host đi qua nó, Resume đi qua `Prompt` để khởi động run mới
-- `WithPermission*` — cơ chế phê duyệt quyền (phê duyệt thủ công cho thao tác nguy hiểm), ứng dụng tiểu thuyết không có thao tác nguy hiểm, **không sử dụng**
+1. **tools tất định về byte** — Description/Schema dựng lại mỗi lần, mọi việc lặp map đều sắp xếp trước
+2. **lịch sử append-only** — tin nhắn chỉ nối thêm không viết lại; nén ngữ cảnh là giao dịch tường minh "trả một lần miss toàn bộ để đổi lấy cửa sổ", hình chiếu bắt buộc `CommitOnProject`
+3. **nội dung động đẩy xuống đuôi** — phong bì/chỉ thị đều nối ở đuôi, không bao giờ ghi ngược tin nhắn sớm
 
-**Hook chiến lược đã bật**: `WithToolGate` — mục đích duy nhất là chặn cứng gửi `subagent` khi `phase=complete` (`agents/build.go` `completePhaseGate`). Sau khi hoàn thành nếu người dùng yêu cầu viết tiếp/viết lại, Coordinator LLM vẫn có thể tự gửi subagent, còn Writer ghi chương vượt giới hạn sẽ bị `commit_chapter` từ chối, `CheckpointDeltaGuard` lại không cho `end_turn` → vòng lặp chết. Flow Router trả về nil ở trạng thái complete chỉ chặn Host tự động gửi, không chặn được LLM chủ động gửi, nên cần Gate bổ sung một lớp bảo vệ trạng thái cuối tại điểm yết hầu. Đây là dự phòng quy trình mục đích hẹp, **không phải luồng phê duyệt `WithPermission*`**, không được nhầm lẫn.
+Cấu hình theo "mỗi sách một gốc, mỗi vai một tên, mỗi phiên một key": hệ OpenAI dùng `PromptCacheKey = nvl-<hash sách>-<vai>#<số spawn>` làm route affinity (mặc định chỉ gửi cho endpoint chính thức, trạm trung chuyển bật tường minh được); hệ Claude dùng breakpoint trượt `CacheLastMessage: "ephemeral"` + breakpoint sàn system. Worker luôn khai ý định cache, client OpenAI gỡ breakpoint tường minh ở biên request, mặc định dùng cache tự động, tránh việc một số mô hình từ chối `prompt_cache_breakpoint` hoặc kết quả công cụ của Responses bị kiểm cục bộ thất bại. Chiến lược đổi theo client thực tế, phủ cả `/model`, cập nhật cấu hình và fallback (xem `docs/prompt-cache-design.md` §7.3). **Vạch đỏ chốt khóa**: mọi đại lượng vào khóa cache được đóng băng ngay lần tính đầu trong phiên, thà cũ còn hơn vỡ cache. Việc phát hiện đứt gãy (`host/usage.go noteCacheBreak`) chỉ quan sát không sửa, số đếm vào `usage.json cache_breaks` và bảng cache trong TUI.
 
 ---
 
-## 7. Tầng Host
+## 7. Engine và Arbiter
 
-### 7.1 Cấu trúc
+### 7.1 Vòng lặp Engine (`internal/host/engine.go`)
 
-```go
-type Host struct {
-    cfg               bootstrap.Config
-    bundle            assets.Bundle
-    store             *store.Store
-    models            *bootstrap.ModelSet
-    coordinator       *agentcore.Agent
-    coordinatorCtxMgr *corecontext.ContextEngine  // liên kết cửa sổ ngữ cảnh khi đổi mô hình
-    askUser           *tools.AskUserTool
-    writerRestore     *ctxpack.WriterRestorePack
-
-    observer     *observer
-    router       *flow.Dispatcher  // ranh giới công cụ đồng bộ + Route + Steer
-    usage        *UsageTracker
-    usageCancel  context.CancelFunc
-    budget       *BudgetSentinel   // thành phần chính sách Host: thực thi tuyên bố ngân sách người dùng (tương đương Abort đại diện), ưu tiên hơn Dispatcher tại ranh giới đồng bộ
-    notifier     *notify.Notifier  // tầng quan sát: bản sao ngoài màn hình của ba loại cảnh báo run_end/repeat/budget, không bao giờ can thiệp luồng điều khiển
-
-    events, streamCh, done chan ...
-
-    mu        sync.Mutex
-    lifecycle lifecycle  // idle / running / paused / completed
-    closeOnce sync.Once
+```
+for {
+    áp dụng hành động đổi trạng thái điều khiển của can thiệp (rút hết; hold+dispatch dựng sự kiện làm lại trước)
+    advanceGate.HandleBoundary() // tiêu thụ hold + đối chiếu giấy phép review
+    inst := phiếu việc can thiệp ?? Route(LoadState) ?? planStartFallback
+    inst == nil → return          // hoàn thành sách / dừng ngữ nghĩa, chờ Continue
+    precheck(inst)                // hóa thân tính xác định của ToolGate cũ: thời hoàn thành thì bỏ phân công;
+                                  // chương đích của writer chưa mở → chuyển sang architect mở rộng
+    advanceGate.Allow(inst)       // chỉ chặn chương mới tiến lên chưa được cấp phép
+    trackDeadlock(inst)           // cùng Agent+Task tái hiện liên tiếp: 3 lần hỏi Arbiter, 5 lần ngắt
+    runWorker(inst)               // subagent.Runner.Run + chuyển tiếp tiến độ + sự kiện DISPATCH
+    phân loại lỗi: lỗi xác định → tạm dừng; lỗi đầu thử lại một lần; lỗi nữa → Arbiter (retry/reroute/abort)
+    biên chính sách: budget → advanceGate
 }
 ```
 
-### 7.2 API công khai
+Một goroutine chạy tuần tự; cancel `ctx` = tạm dừng (checkpoint bảo đảm không mất). **Trạng thái điều khiển chỉ đổi ở biên vòng lặp**: hold/reopen/dispatch của can thiệp xếp hàng đến biên mới commit (tổ hợp hold+dispatch thực hiện phiếu việc dựng hàng đợi trước, rồi mới cho Gate tiêu thụ hold); answer/rules thực thi ngay. Chế độ `review` chỉ ràng buộc chương mới tiến lên, không chặn làm lại, xét duyệt, bảo trì cấu trúc và khôi phục commit. Phiếu việc của Arbiter được đối chiếu Expect trước khi thực hiện (các trường ngữ nghĩa Phase/Flow/QueueHead; CheckpointSeq chỉ kiểm toán, không đối chiếu — lúc can thiệp worker thường đang chạy, seq ắt đổi), không khớp thì bỏ và gửi can thiệp gốc **đồng bộ** quay lại đường phán quyết đầy đủ để hỏi lại.
 
-**Vòng đời** (cổng vào Run của Coordinator): `Start` / `StartPrepared` / `Resume` / `Continue` / `Steer` / `Abort` / `Close`
+### 7.2 Arbiter (`internal/arbiter/`)
 
-**Kênh quan sát**: `Events` / `Stream` / `Done` (xả luồng đi qua sentinel trong streamCh)
+Bốn tình huống, mỗi tình huống một cặp `Collect*Facts` (biên IO) / `Decide*` (ngoài request mô hình do bộ thực thi thống nhất quản lý thì không IO, phát lại offline được) + kiểu Decision riêng (hành động không khớp tình huống thì không biểu diễn được về kiểu):
 
-**Tổng hợp UI**: `Snapshot()` — TUI lấy tất cả dữ liệu hiển thị một lần
+| Tình huống | Kích hoạt | Kiểu quyết định |
+|---|---|---|
+| `plan_start` | Mở sách mới | Chọn planner short/long + mở rộng yêu cầu quá ngắn |
+| `intervention` | Người dùng can thiệp | tổ hợp answer/rules/hold/reopen/dispatch (thứ tự thực hiện do Engine cố định) |
+| `worker_failure` | Worker báo lỗi và phân loại tính xác định không có lối ra | retry / reroute / abort |
+| `deadlock` | Cùng chỉ thị lặp mà không tiến triển | retry / reroute / abort |
 
-**Cấu hình/Mở rộng**: Quản lý mô hình (`SwitchModel`), nhập suy ngược tiểu thuyết bên ngoài (`ImportFrom`), đối thoại đồng sáng tác (`CoCreateStream`), phát lại sự kiện (`ReplayQueue`), hồ sơ mô phỏng (`Simulate`/`ImportSimulationProfile`), xuất (`Export`)
+Đường thất bại: bộ thực thi cấu trúc thống nhất chọn JSON Schema nguyên sinh hoặc hợp đồng prompt theo năng lực; lỗi định dạng/Schema ở chế độ prompt và lỗi kiểm nghiệp vụ ở cả hai chế độ phản hồi nguyên nhân chính xác cho mô hình sửa tiếp đến khi thành công hoặc `context` kết thúc, không đặt giới hạn số lần. Vi phạm hợp đồng nguyên sinh, từ chối, cắt cụt, kết thúc lỗi và lỗi request không thể retry trả về tường minh ngay; can thiệp không sinh ghi nào, khởi động báo lỗi tường minh, failure/deadlock tạm dừng bảo thủ. **Đầu ra của Arbiter cũng không đáng tin như mọi đầu ra LLM** — sau khi kiểm JSON Schema, `Validate` tiếp tục kiểm máy móc theo sự kiện (ràng buộc phase, reopen chỉ khi đã hoàn thành, chương vượt biên). Lượng dùng đi vào hệ ngân sách và usage qua `usageTrackedModel`.
 
-Không có các phương thức điều phối nghiệp vụ như `decideNext` `retryActiveTask`. Flow Router là hàm thuần túy + tổ hợp mỏng của gửi Steer, không giữ trạng thái ngầm như "tác vụ đang thử lại".
+### 7.3 Vỏ Host (`internal/host/host.go`)
 
-### 7.3 Dạng `waitDone`
+Vòng đời (`StartPrepared`/`Resume`/`Continue`/`Steer`/`Abort`/`Close`), điều phối can thiệp (FIFO tuần tự + bảo vệ crash PendingSteer), chiếu sự kiện, quản lý mô hình. Kênh quan sát `Events`/`Stream`/`Done`, UI gộp `Snapshot()`, các lối mở rộng (nhập/xuất/đồng sáng tác/phỏng tác/đổi mô hình).
 
-```go
-func (h *Host) waitDone() {
-    h.coordinator.WaitForIdle()
-    h.observer.finalize()
-
-    if Phase == Complete { lifecycle=completed; gửi sự kiện "sáng tác hoàn thành" }
-    else if running        { lifecycle=idle;     gửi sự kiện "Coordinator dừng (đã hoàn thành N chương)" }
-
-    select { case h.done <- struct{}{}: default: }
-}
-```
-
-Ba việc: Chờ idle → Chuyển lifecycle → Gửi sự kiện trạng thái cuối + gửi tín hiệu done. **Cấm `Inject` / `FollowUp` / `Prompt` xuất hiện trong thân hàm**. Sau khi LLM chạy xong một Run, toàn bộ Host vào trạng thái cuối.
-
-Chỉ có hai cách để hoạt động trở lại: người dùng chủ động `Continue`/`Start`, hoặc khởi động lại tiến trình đi qua `Resume`.
-
-> Bài học lịch sử: Đã từng thêm bản vá tự động khởi động lại Run bằng `idleResumeCount` trong hàm này. Trong lần chạy dài mimo duy nhất thực sự kích hoạt, 100% không giải cứu được, mà còn che giấu nguyên nhân thực sự ở tầng agentcore là "tin nhắn thinking-only stop đi vào lịch sử". **"Khởi động lại phòng thủ" ở tầng Host luôn là sửa chữa sai chỗ**. Xem `feedback_no_host_resilience.md` và §10 mục 5.
+`runEnded` (callback engine.onDone) định trạng thái cuối theo sự kiện của store: Phase=Complete → completed + tổng kết hoàn thành tất định (không gọi LLM); còn lại → idle/paused. **Cấm mọi logic "tự chạy tiếp" xuất hiện ở đây** (bài học lịch sử §10 mục 5).
 
 ---
 
-## 8. Khởi động và Khôi phục
+## 8. Khởi động, khôi phục và can thiệp
 
 ### 8.1 Tạo mới
 
 ```
-Người dùng: "yêu cầu một câu"
-  → Host.Start
-    → store.Progress.Init / store.Checkpoints.Reset
-    → coordinator.Prompt(userPrompt) + flow.Dispatcher.Enable + Dispatch
-    → Vòng lặp dài Coordinator: lập kế hoạch → viết 1..N → xét duyệt → done
+User: "yêu cầu một câu"
+  → StartPrepared(raw)
+    → Progress.Init / Checkpoints.Reset
+    → StartPrompt cố định vào RunMeta (sự kiện đầu vào ghi đĩa trước phán quyết)
+    → Arbiter phán plan_start (chọn planner + mở rộng yêu cầu) → thất bại báo lỗi tường minh (kiểm toán kèm error)
+    → PlanStartRecord cố định vào RunMeta (phán quyết ghi sự kiện trước, rồi mới khởi thực thi)
+    → engine.start (chỉ thị phân công đầu tiên)
 ```
+
+Phán quyết thất bại không phải ngõ cụt: StartPrompt đã có, mọi lần khôi phục/tiếp tục sau đó đều được engine phán bù (xem §8.2).
 
 ### 8.2 Khôi phục (khởi động lại sau crash)
 
 ```
-Tiến trình khởi động
-  → Đọc Progress + Checkpoint gần nhất + PendingCommit + PendingSteer
-  → buildResumePrompt → thông báo ngắn (không phải lệnh cấp bước)
-  → coordinator.Prompt(resumePrompt) + Dispatcher.Enable + Dispatch
-  → Coordinator tiếp tục theo lệnh Host
+Process khởi động → resumeLabel (chỉ nhãn UI) → cảnh báo nhất quán → AdvanceGate đối chiếu
+  → có PendingSteer → đi đồng bộ đường phán quyết can thiệp (can thiệp có hiệu lực trước khi chạy tiếp) rồi kéo engine lên
+  → nếu không thì engine.start(nil): chỉ khôi phục sự kiện, Route tính lại từ store để chạy tiếp
 ```
 
-Resume dùng `Prompt` khởi động Run mới (đếm lượt reset, ngữ cảnh sạch), không phải `FollowUp`. Bước đầu tiên rõ ràng sau khi khôi phục được Flow Router `Dispatch` ngay lập tức, các bước tiếp theo phát sinh tại ranh giới đồng bộ khi subagent trả về thành công.
+Không có phiên hội thoại nào cần khôi phục. Crash ở giai đoạn lập kế hoạch (phán quyết đã ghi đĩa, foundation đầu tiên chưa ghi) được `planStartFallback` phân tiếp theo PlanStartRecord, không làm lại phán quyết đã có. Nếu phán quyết khởi động **chưa từng hoàn thành** (mô hình lỗi lúc khởi động), `planStartFallback` phán bù tại chỗ theo StartPrompt — đây là thử lại lần phán đầu, không vi phạm "khôi phục không phán lại"; phán bù thất bại thì tạm dừng và thông báo tường minh, không được dừng im lặng. Phân công lặp an toàn nhờ lũy đẳng của công cụ (§5.4).
 
-### 8.3 Can thiệp người dùng
+### 8.3 Người dùng can thiệp
 
-| Cổng vào | Tiền tố | Ngữ nghĩa | Triển khai |
-|---|---|---|---|
-| `Steer(text)` | `[người dùng can thiệp]` | Sửa đổi/tra vấn, cần Coordinator phán xét | Khi đang chạy đi qua `Inject`; khi tắt máy ghi PendingSteer vào `meta/run.json` |
-| `Continue(text)` | `[người dùng can thiệp]` | Tiếp tục viết, đánh thức sau khi tắt máy | Khi đang chạy đi qua `FollowUp`; khi tắt máy đi qua `Inject` tự động khôi phục run |
+`Steer`/`Continue` đi thống nhất đường phán quyết Arbiter (`doIntervention`):
 
-Hai cổng vào thống nhất qua helper `interventionMsg` thêm tiền tố `[người dùng can thiệp]` — đây là điểm neo phân loại can thiệp của `coordinator.md`; từng có lúc Continue gửi văn bản trần sẽ bỏ qua phân loại, bị nhầm phân công writer sửa chương đã viết (đã sửa).
+```
+Lưu bền PendingSteer (bảo vệ crash) → Collect facts → Decide (cỡ giây)
+  → ghi decisions.jsonl → hiển thị answer / ghi đĩa rules ngay
+  → hold/reopen/dispatch xếp hàng commit ở biên (engine đang dừng thì thực hiện ngay và kéo engine theo ý định)
+  → mọi hành động thành công → xóa nguyên tử PendingSteer (ClearHandledSteer)
+```
 
-Ngữ nghĩa `Inject`: Chèn hàng đợi khi đang chạy; tự động khôi phục run và chèn khi nhàn rỗi; xếp hàng chờ khi tạm dừng.
+Bảo vệ crash là **lưu bền một lượt đang bay theo kiểu best-effort**: lần đầu `SetPendingSteer` thất bại sẽ báo lỗi tường minh và dừng phán quyết, tuyệt đối không chạy tiếp khi không có bản ghi khôi phục; thời gian phán quyết, hành động thất bại (giữ lại để phát lại), thoát bình thường/Abort (defer lưu lại phiếu việc còn sót) đều được bảo vệ. Vẫn còn hai cửa sổ tuyên bố rõ là không bảo đảm — bị kill cứng sau khi phiếu việc vào hàng đợi thực thi trong bộ nhớ (cỡ mili giây), đầu vào đồng thời đang chờ interMu. Người dùng có mặt sẽ nhận ra, chi phí gửi lại cỡ giây.
 
-**Tầng lưu trữ bền vững cho can thiệp dài hạn**: Yêu cầu dài hạn về "cách viết" trong phân loại can thiệp (phong cách viết/quy tắc chất lượng) được Coordinator gọi `save_user_rules` để LLM chuẩn hóa, hợp nhất vào snapshot quy tắc cuốn sách `meta/user_rules.json`, `novel_context` đưa vào `working_memory.user_rules` — tất cả subagent tự động thấy mỗi chương, có hiệu lực qua nén, qua khởi động lại, không phụ thuộc bộ nhớ hội thoại Coordinator và chuyển tiếp phân công (chi tiết xem [Snapshot quy tắc người dùng](user-rules-runtime.md)). Ba loại can thiệp còn lại bản thân đã rơi vào store (phạm vi/cốt truyện/cấu trúc → compass/outline, thiết lập/nhân vật → foundation, sửa chương cũ → PendingRewrites). Đi qua phong bì không đi qua system prompt: bảo vệ cache tiền tố system chéo chương của writer.
+**Tầng lưu bền cho can thiệp dài hạn**: quy tắc phong cách/chất lượng viết được hành động `rules` của phán quyết chuẩn hóa qua `userrules.Service` vào snapshot quy tắc của sách, `novel_context` inject `working_memory.user_rules` — có hiệu lực xuyên nén, xuyên khởi động (xem [snapshot quy tắc người dùng](user-rules-runtime.md)). Các lối ra còn lại vốn ghi vào store (độ dài/cốt truyện → phân architect, sửa chương cũ → editor xếp PendingRewrites, làm lại sau hoàn thành → reopen).
 
-> Lịch sử: Giai đoạn đầu "yêu cầu dài hạn về phong cách" đi qua `save_directive` độc lập → `meta/user_directives.json` (có điểm neo tiến độ at_chapter). Ngày 2026-06-28 hợp nhất với `save_user_rules` — hai cái trùng lặp về sở thích văn bản tự do, "có hay không có điểm neo" là câu hỏi phân loại mờ, nên bỏ `save_directive`, yêu cầu viết lách dài hạn thống nhất về user_rules; `meta/user_directives.json` cũ không còn được đọc hay di chuyển. Yêu cầu thực sự gắn với tiến độ cốt truyện/cấu trúc giao cho architect, không dùng lệnh văn bản làm phương tiện nữa.
+### 8.4 Điều khiển việc tiến chương
+
+`ChapterAdvanceGate` thống nhất thực hiện hai loại ý định người dùng ở hai thang thời gian khác nhau:
+
+| Ý định | Nguồn | Ngữ nghĩa |
+|---|---|---|
+| `AdvanceMode=review` + permit chính xác | `/review on`, `/next` | Chính sách bền: mỗi chương mới tiến lên phải được cho qua riêng |
+| `AdvanceHold` | Arbiter intervention | Ý định một lần: tạm dừng ở biên hiện tại, khi làm lại cạn, hoặc khi chương đích commit ổn định |
+
+Giấy phép gắn với số chương. Chỉ khi chương đích vào CompletedChapters, PendingCommit đã xóa và checkpoint commit tồn tại mới tiêu thụ, nên crash ở bất kỳ cửa sổ nào của saga commit cũng không dùng cùng một giấy phép cho chương kế. Bất biến chi tiết xem [Chapter Advance Gate](chapter-advance-gate.md).
 
 ---
 
@@ -394,112 +424,130 @@ Ngữ nghĩa `Inject`: Chèn hàng đợi khi đang chạy; tự động khôi p
 
 ```
 internal/
-  domain/         Dữ liệu thuần túy: Phase / FlowState / Progress / Checkpoint / Scope / Story / Plan /
-                  Review / StateChange / quy tắc chuyển tiếp Phase-Flow
-  store/          Lưu trữ bền vững hệ thống tệp (tmp+rename + ba bước nguyên tử): progress / checkpoints / outline /
-                  drafts / summaries / characters / world / signals / run_meta / runtime / session
-  tools/          11 công cụ Agent, công cụ ghi toàn bộ ba bước nguyên tử + digest idempotent + ConcurrencySafe=false
-                  + premise_structure (dùng nội bộ trong save_foundation) + ask_user
-  agents/         build.go lắp ráp Coordinator + ba subagent; ctxpack/ chiến lược nén ngữ cảnh Writer
-  host/           host.go + resume.go + observer.go + events.go + usage.go + usage_replay.go
-                  + stream_extract.go + cocreate.go
-    flow/         router.go (hàm thuần túy 11 nhánh) + state.go + dispatcher.go + router_test.go
-    reminder/     stop_guard.go (Coordinator) + subagent_guards.go (CheckpointDeltaGuard ×3)
-    imp/          Nhập suy ngược tiểu thuyết bên ngoài: tách → foundation → phân tích từng chương
-    exp/          Xuất chương đã hoàn thành: gộp chương → TXT / EPUB 3, hậu tố đường dẫn điều khiển; chỉ đọc thuần túy, không phụ thuộc LLM
-  entry/          tui (Bubble Tea) / headless / startup
-  bootstrap/      config + ModelSet + provider failover + trình hướng dẫn cài đặt
-  models/         Bảng đăng ký mô hình công khai OpenRouter v.v. + làm mới giá (cache đĩa 24h)
-  errs/           Phân tầng lỗi
-  diag/           Module chẩn đoán chỉ đọc đăng ký luồng sự kiện host
-  utils/          Di sản kiến trúc cũ (một số công cụ phân tích, code mới không nên phụ thuộc)
+  domain/         dữ liệu thuần: Phase / FlowState / Progress / Checkpoint / Scope / Story / Plan /
+                  Review / StateChange / quy tắc chuyển Phase-Flow
+  store/          lưu bền trên hệ thống tệp (tmp+rename + điều phối lũy đẳng; commit có sự kiện theo giai đoạn Saga): progress / checkpoints / outline /
+                  drafts / summaries / characters / world / signals / run_meta / runtime /
+                  session / decisions (kiểm toán phán quyết)
+  tools/          11 công cụ Agent, công cụ ghi nguyên tử từng tệp + lỗi tường minh + lũy đẳng; commit dùng thêm Saga lưu bền
+  flow/           chính sách định tuyến (hàm thuần + biên IO): router.go (bảng quyết định Route) + state.go (LoadState)
+                  + pause.go (phán điểm dừng)
+  arbiter/        tầng phán quyết ngữ nghĩa (LLM-as-function): plan_start / intervention / failure (deadlock)
+                  cặp hàm Collect/Decide theo tình huống + kiểu Decision theo tình huống + kiểm máy móc
+  agents/         build.go lắp ba Worker (subagent.Runner, Engine gọi thẳng theo kiểu lập trình); ctxpack/ chiến lược nén ngữ cảnh Writer
+    guard/        subagent_guards.go (CheckpointDeltaGuard ×3, lan can sự kiện của Worker)
+  host/           host.go (vòng đời/điều phối can thiệp) + engine.go (vòng thực thi xác định) + observer*.go
+                  + events.go + usage*.go + budget.go + advance_gate.go + resume.go + cocreate.go
+    imp/          nhập tiểu thuyết ngoài kiểu biên dịch ngữ nghĩa: ingest → segment → analyze → synthesize → publish (suy trạng thái thuần + LLM làm hàm)
+    exp/          xuất chương đã hoàn thành: TXT / EPUB 3; chỉ đọc
+    adapt/        chuyển thể sách thành sản phẩm làm video (/video, xem docs/video.md)
+    tts/          sách nói: mỗi chương một MP3 qua Vbee (xem docs/audiobook.md)
+    comic/        truyện tranh: dựng trang, xuất PDF/CBZ/EPUB (xem docs/comic.md)
+  entry/          tui (Bubble Tea) / web / headless / startup
+  comicdraw/ imggen/ vbee/  dựng đồ họa trang truyện / sinh ảnh / client Vbee TTS
+  bootstrap/      config + ModelSet + provider failover + trình cài đặt
+  eval/           đánh giá offline (A/B prompt/voice, hồi quy)
+  diag/ errs/ models/ notify/ rules/ userrules/ stylestat/ ...
 
 assets/
-  prompts/        coordinator (~55 dòng) / architect-short|long / writer / editor / import-* / simulation-*
-  references/     Kỹ thuật viết + mẫu thể loại + lập kế hoạch tác phẩm dài v.v.
-  styles/         Mặc định/kiếm hiệp/ngôn tình/trinh thám
+  prompts/        arbiter-plan-start / arbiter-intervention / arbiter-failure / architect-short|long
+                  / writer (mẫu giao thức, placeholder {{VOICE}}) / editor / import-* / simulation-*
+  voice.md        tiêu chuẩn viết (mặc định tích hợp của tầng văn phong; ghi đè ba tầng xem docs/voice-layer.md)
+  references/     kỹ thuật viết + anti-ai-tone + mẫu thể loại...
+  styles/         mặc định/kỳ ảo/ngôn tình/trinh thám (người dùng ghi đè/thêm được)
 
-../agentcore     Framework Agent chung (thư mục anh em go.work, có thể thêm tính năng chung, không thêm nghiệp vụ)
-../litellm       Cổng LLM
+../agentcore     framework Agent chung (thư mục anh em go.work, thêm được năng lực chung, không thêm nghiệp vụ)
+../litellm       cổng LLM
 ```
 
-### 9.1 Cột mốc phát triển
+### 9.1 Cột mốc tiến hóa
 
-| Thời gian | Tái cấu trúc | Kết quả thuần |
+| Thời gian | Tái cấu trúc | Kết quả ròng |
 |---|---|---|
-| 2026-04-10 | `internal/orchestrator/` (6342 dòng) → `host/` + `agents/` | Core runtime -74% |
-| 2026-04-20 | Hybrid Coordinator: Tạo mới `host/flow/`, `reminder/` gọn lại, `coordinator.md` 88 dòng → 45 dòng | Tỷ lệ lỗi định tuyến tiệm cận 0 |
-| 2026-05-02 | agentcore `WithMaxToolErrors(0)` + `isReasoningOnlyStopAssistant`; `StreamIdleTimeout=5min`; Xóa bản vá tiếp tục chạy `idleResumeCount` | mimo / slow-thinking streaming chạy thông |
-| 2026-06-05 | Vòng kín lập kế hoạch cuộn (`expand_arc`/`append_volume`) + `/import` suy ngược phân tầng tiếp tục viết + can thiệp phạm vi người dùng | 200+ chương chạy thông lần đầu |
+| 2026-04-10 | `internal/orchestrator/` (6342 dòng) → `host/` + `agents/` | lõi runtime -74% |
+| 2026-04-20 | Hybrid Coordinator: dựng `host/flow/`, định tuyến gom về hàm thuần | tỷ lệ lỗi định tuyến tiệm cận 0 |
+| 2026-05-02 | sửa agentcore suy nghĩ chậm/streaming; xóa bản vá chạy tiếp `idleResumeCount` | mimo / streaming suy nghĩ chậm chạy thông |
+| 2026-06-05 | vòng kín lập kế hoạch cuộn + `/import` suy ngược để viết tiếp | 200+ chương chạy thông lần đầu |
+| 2026-07-12 | **thay mặt điều khiển Engine + Arbiter**: vòng lặp dài của Coordinator và bảy miếng vá nghỉ hưu; tầng văn phong ghi đè ba tầng; năm vòng review đối kháng gia cố | mỗi biên bỏ một lần chuyển tiếp LLM; mặt điều khiển test offline 100%; phán quyết ngữ nghĩa phát lại được |
+| 2026-07-15 | **đường ống biên dịch ngữ nghĩa `/import`**: bỏ quy tắc cắt viết cứng, chuyển sang biên dịch theo giai đoạn ingest→segment→analyze→synthesize→publish; suy trạng thái thuần (`NextAction(Facts)`) + artifact gắn dấu vân tay đầu vào, khôi phục lũy đẳng toàn trình | cách cắt tự mạnh lên theo năng lực mô hình; không enum giai đoạn trôi; ngắt giữa chừng tiếp được, mặt điều khiển test offline được |
 
-Thực nghiệm: hy3-preview free 12 chương / 73 phút, mimo-v2.5-pro 10 chương / 84.000 chữ (trung bình 8400/chương), đều chạy xong một lần; tác phẩm dài gpt-5.4 "Phàm Cốt" 235 chương / 1,27 triệu chữ / trung bình 5407/chương, vòng kín lập kế hoạch cuộn chạy thông.
+Thực nghiệm: hy3-preview free 12 chương / 73 phút, mimo-v2.5-pro 10 chương / 84.000 chữ, đều chạy xong một lần; truyện dài gpt-5.4 "Phàm Cốt" 235 chương / 1,27 triệu chữ chạy thông vòng kín lập kế hoạch cuộn (số liệu thời Coordinator, lần chạy đầu thời Engine chờ bổ sung).
 
 ---
 
 ## 10. Những điều rõ ràng không làm
 
-Vi phạm đồng nghĩa kiến trúc lệch hướng.
+Vi phạm là dấu hiệu kiến trúc lệch.
 
-1. **Không giới thiệu khái niệm Task / Job / WorkItem**. "Nhiệm vụ hiện tại" hiển thị trên UI là chiếu luồng sự kiện, không phải sự kiện.
-2. **Không giới thiệu Dispatcher / Scheduler / Ready Evaluator**. Quyền quyết định nằm ở Coordinator LLM và tầng công cụ.
-3. **Không làm cơ chế "tiếp tục chạy khi nhàn rỗi" kiểu `idle_dispatch`**. Coordinator Run kết thúc = Host gửi done.
-4. **Không ở Host vượt qua Coordinator gọi thẳng SubAgent**. Flow Router ra lệnh `[Host ra lệnh]` qua `coordinator.Steer`, để Coordinator tạo tool_call. Resume dùng `Prompt` khởi động Run mới.
-5. **Không thêm bản vá tự động tiếp tục chạy cho trường hợp LLM dừng bất thường ở Host**. Run kết thúc = Host vào trạng thái cuối. `idleResumeCount` trước đây đã bị xóa (xem §7.3, `feedback_no_host_resilience.md`).
-6. **Không suy luận hoàn thành nhiệm vụ dựa trên "tool exec end"**. Bằng chứng duy nhất của hoàn thành là checkpoint được ghi.
-7. **Không làm mô hình bốn lớp WorkflowInstance / TaskInstance / Command + Apply v.v.**. Tầng sự kiện chỉ có ba loại Progress + Checkpoint + Artifact.
-8. **Không hỗ trợ tác vụ song song**. Một Coordinator Run hoạt động duy nhất, một cuốn sách tiến hành nối tiếp. Nhiều tiểu thuyết hãy dùng nhiều tiến trình.
-9. **Không gọi LLM ở tầng công cụ** (ngoại trừ công cụ Agent chính nó). IO thuần túy + xác thực + idempotent.
-10. **Không để UI đọc trực tiếp Store**. Chỉ có thể đăng ký sự kiện hoặc đọc `Snapshot()` của Host.
-11. **Không dùng tệp tín hiệu làm IPC**. Host đọc trực tiếp Progress + Checkpoint + dàn ý phân tầng, `flow.Route` suy ra lệnh từ sự kiện là định tuyến chuyên biệt hợp lý.
-12. **Không viết state machine Flow ở Host**. Nhãn Flow chỉ được cập nhật bởi công cụ, Router chỉ đọc không ghi.
-13. **Không viết hard-code dự phòng cho "LLM ảo giác"**. Tối ưu prompt, cải thiện cấu trúc giá trị trả về công cụ, làm cho `novel_context` trình bày sự kiện rõ ràng hơn — thay vì Host ép thay đổi luồng.
-14. **Không để diag / tầng quan sát can thiệp luồng điều khiển**. Chẩn đoán chỉ đọc, chỉ tạo Finding và xuất khử nhạy cảm; tự động sửa chữa / tiếp tục chạy / thay đổi luồng đều không làm (xem §2.3 kỷ luật quan sát viên).
-15. **Ngân sách và cảnh báo không vào Route/tầng công cụ, cảnh báo không vào luồng điều khiển**. `BudgetSentinel` là thành phần chính sách Host (thực thi Abort do người dùng ký trước, không đánh giá hành vi mô hình); `notify` là thuần quan sát (không thử lại, không đổi phân công, không tắt máy). `flow.Route` giữ nguyên hàm thuần túy, không nhận biết cả hai.
-
----
-
-## 11. Chiến lược xác thực
-
-### 11.1 Kịch bản ổn định
-
-- **A Chạy dài**: 80~200 chương chạy xong một lần, Phase=complete. Cho phép failover provider, thử lại transient của công cụ; cấm Host tiếp tục chạy hoặc Coordinator chạy nhiều Run.
-- **B Phục hồi crash**: Kill tiến trình sau khi draft chương N / trước khi commit → Resume → Tiếp tục từ consistency_check, không viết lại bản nháp đã ghi xuống đĩa. `checkpoints.jsonl` không có bước trùng lặp.
-- **C Provider không ổn định**: Mô phỏng 503 gián đoạn → litellm failover; vòng lặp chính LLM không nhận biết.
-- **D Can thiệp người dùng**: Steer khi đang chạy → Coordinator xử lý ở lượt tiếp theo; Steer khi tắt máy → prompt Resume lần sau bao gồm.
-
-### 11.2 Tuân thủ (có thể viết thành linter / test)
-
-- `internal/host/` không được phép `import "internal/scheduler"` hay các gói điều phối tương tự
-- Số lượng API vòng đời của `host.go` ổn định; phương thức công khai mới thêm chỉ có thể là loại "cổng vào mở rộng" (đồng sáng tác/nhập/quản lý mô hình)
-- Thân hàm `waitDone` không được phép `coordinator.Inject` / `FollowUp` / `Prompt`
-- Code liên quan đến `recovery` chỉ được xuất hiện trong `host/resume.go`
-- `flow.Route` phải là hàm thuần túy: cấm đọc Store / bất kỳ IO nào
-
-### 11.3 Lặp lại chất lượng
-
-Sửa `writer.md` ngay lập tức tạo ra thay đổi phong cách; Thêm tiêu chí xét duyệt editor mới tương thích ngược (save_review nhận JSON có cấu trúc). Thêm một tài liệu tham khảo md cần đấu dây ở ba chỗ (`tools.References` field + `loadReferences` trong `assets/load.go` + chèn `writerReferences`/`architectReferences` trong `novel_context.go`), không phải đặt vào thư mục là tự động tải — `References` là ánh xạ trường tường minh, tiện cắt theo vai/chương.
-
-**Thống kê phong cách toàn tập (`internal/stylestat`)**: Cửa sổ xét duyệt trong cung với "tic câu trung bình vài chục lần/chương, hình thái đồng cấu cuối chương, lặp từng chữ chéo chương" loại cố định toàn tập này về mặt tự nhiên là mù — nhìn từng chương mỗi chỗ đều bình thường. `novel_context` chạy thống kê xác định trên tất cả chương đã hoàn thành theo đường dẫn chương (loại mẫu câu/cụm từ tần số cao gần cửa sổ/câu lặp chéo chương/hình thái cuối chương/định dạng tiêu đề lẫn lộn), đưa vào `episodic_memory.style_stats`: editor phán xét theo số trong chiều aesthetic, writer dựa vào đó tự tránh. **Thống kê giao code, phán xét giao LLM** — ngưỡng không hard-code trong code, số có thành bệnh hay không do mô hình phán xét theo thể loại. Song song với nó là `rules.Lint` đáy chất lượng sản phẩm (markdown còn sót/đoạn không phải tiếng Việt) luôn thực thi trong commit_chapter, chỉ trả về sự kiện.
+1. **Không đưa vào khái niệm Task / Job / WorkItem**. "Nhiệm vụ hiện tại" hiển thị trên UI là hình chiếu của luồng sự kiện, không phải sự kiện.
+2. **Không phát minh bộ điều phối thứ hai ngoài Route**. Mọi "kế tiếp phân cho ai" phải qua bảng quyết định Route (đặc tả vét cạn ghim chặt) hoặc phán quyết Arbiter (ghi đĩa kiểm toán), không cho phân công bằng if-else rải rác.
+3. **Không làm cơ chế "chạy tiếp khi rảnh"**. Vòng lặp Engine kết thúc = Host vào trạng thái cuối; chạy lại chỉ bằng `Continue` của người dùng hoặc khởi động lại `Resume`.
+4. **Không thêm quy huấn hành vi vào prompt**. Cần lan can hành vi nghĩa là phân tầng sai — bất biến đưa vào tiền đề công cụ, phán đoán vào Arbiter, quy trình vào Route.
+5. **Không thêm bản vá tự chạy tiếp ở Host cho việc dừng bất thường**. `idleResumeCount` trước đây, trong lần chạy dài duy nhất thật sự kích hoạt, 100% không cứu được, lại còn che nguyên nhân thật ở tầng agentcore (xem `feedback_no_host_resilience.md`).
+6. **Không suy việc hoàn thành từ "tool exec end"**. Bằng chứng hoàn thành duy nhất là checkpoint được ghi.
+7. **Không làm mô hình bốn tầng WorkflowInstance / Command + Apply**. Tầng sự kiện chỉ có Progress + Checkpoint + Artifact.
+8. **Không hỗ trợ Worker song song**. Một vòng Engine hoạt động, một cuốn tiến tuần tự. Nhiều tiểu thuyết thì dùng nhiều process.
+9. **Không gọi LLM ở tầng công cụ** (trừ bản thân công cụ Agent). Chỉ IO + kiểm tra + lũy đẳng.
+10. **Không cho UI đọc Store trực tiếp**. Chỉ được đăng ký sự kiện hoặc đọc `Snapshot()` của Host.
+11. **Không viết máy trạng thái Flow ở phía Host**. Nhãn Flow chỉ do công cụ cập nhật, Route chỉ đọc không ghi.
+12. **Không viết cứng dự phòng cho "ảo giác LLM"**. Hãy tối ưu prompt, cải tiến giá trị trả về của công cụ, để novel_context trình bày sự kiện rõ hơn.
+13. **Không để diag / tầng quan sát chen vào luồng điều khiển**. Chẩn đoán chỉ đọc; tự sửa / chạy tiếp / đổi luồng đều không làm.
+14. **Chính sách ngân sách và tiến chương không vào tầng Route/công cụ**. `BudgetSentinel` / `ChapterAdvanceGate` là thành phần chính sách ở biên Engine (thực hiện chỉ thị người dùng đã ký trước, không đánh giá hành vi văn chương); `notify` chỉ quan sát.
+15. **Sửa mặt điều khiển phải sửa đặc tả vét cạn trước rồi mới sửa mã**; **bump agentcore phải qua test hợp đồng**.
+16. **Không làm DSL workflow chung, event sourcing, State Digest toàn cục**. Route là một bảng cho một miền, tổng quát hóa là thiết kế quá mức.
 
 ---
 
-## 12. Tóm tắt
+## 11. Chiến lược xác minh
 
-> **Để LLM viết hoàn chỉnh một cuốn tiểu thuyết trong một lần Run, Host chỉ đảm nhận khởi động / khôi phục / định tuyến / quan sát, ghi sự kiện do công cụ ghi xuống đĩa nguyên tử, quyền quyết định để lại cho mô hình nhiều nhất có thể.**
+### 11.1 Danh mục tài sản test
 
-Không có workflow engine, không có task queue, không có dispatcher, không có scheduler. Chỉ có:
+| Tầng | Tài sản | Phủ |
+|---|---|---|
+| Đặc tả mặt điều khiển | `flow/router_exhaustive_test.go` | vét cạn 120.000 tổ hợp của bảng Route + tính chất hàm thuần/tất định/bảo toàn |
+| Hợp đồng framework | `agents/agentcore_contract_test.go` | 5 giả định hành vi agentcore, chạy qua `Runner.Run` (bắt buộc trước khi nâng cấp) |
+| Engine đầu cuối | `host/engine_test.go` | mô hình giả + công cụ thật: viết trọn sách / phán quyết lỗi / phán quyết bế tắc / thời điểm nghiệm thu làm lại / boundary hold dừng ngay / giữ can thiệp khi tranh chấp lúc thoát / một giấy phép một chương |
+| Phán quyết | `arbiter/arbiter_test.go` | parse / retry kèm phản hồi / ma trận kiểm theo tình huống / thu thập sự kiện |
+| Hợp đồng đường ống sự kiện | test store/tools | kho phản hồi xuyên khởi động, ghi chép vi phạm latest-wins/xóa khi viết lại/inject novel_context, PlanStart giữ qua Init |
+| Tầng văn phong | `assets/load_test.go` | tách giống từng byte / ngữ nghĩa ghi đè ba tầng / eval cùng đường lắp ráp |
+| Chất lượng ngữ nghĩa | `internal/eval` + decisions.jsonl | A/B prompt/voice, phát lại phán quyết offline (đang xây bộ hồi quy) |
 
-- Một Coordinator 100_000 lượt
-- Ba loại subagent chức năng (ngữ cảnh và mô hình độc lập)
-- 11 công cụ nguyên tử
-- Một tệp checkpoint jsonl
-- Vỏ Host ~860 dòng
-- Hàm thuần túy Flow Router ~150 dòng (11 nhánh + unit test)
+### 11.2 Kịch bản ổn định
 
-Mỗi dòng code nghiệp vụ Host là cược đặt chống lại việc nâng cấp mô hình. **Host tối thiểu, Prompt tối đa (tầng chất lượng), Công cụ mạnh nhất** để kiến trúc tự động tốt hơn mỗi năm — Coordinator quyết định chính xác hơn, Writer viết tốt hơn, Editor xét duyệt chính xác hơn, Architect lập kế hoạch tinh tế hơn, đều là lợi ích trực tiếp từ việc đổi mô hình mà kiến trúc không cảm nhận được.
+- **A chạy dài**: 80~200 chương chạy xong một lần, Phase=complete. Cho phép provider failover, retry; cấm mọi việc tự chạy tiếp.
+- **B khôi phục crash**: kill process sau bất kỳ step nào → Resume → Route chạy tiếp từ sự kiện, không viết lại sản phẩm đã ghi đĩa, checkpoints không trùng step. Crash lúc lập kế hoạch đi theo PlanStartRecord.
+- **C provider chập chờn**: 503 ngắt quãng → litellm failover, Worker không cảm nhận.
+- **D người dùng can thiệp**: Steer khi đang chạy → phản hồi phán quyết cỡ giây, hành động commit ở biên; Steer khi dừng → phán xong kéo lên theo ý định; crash → phát lại PendingSteer.
 
-Ngược lại hard-code trong Host các quy tắc như "lần xét duyệt trước nói viết lại chương 3, 5" hay "liên tiếp 3 lần không tiến thì tắt máy", khi mô hình nâng cấp sẽ khiến nó trở thành **lợi nhuận âm**: Phán xét lẽ ra LLM làm trở nên thừa, logic bảo vệ trở thành báo cáo sai. **Tệ nhất là không ai dám xóa — xóa đồng nghĩa với "tin tưởng mô hình", gánh nặng tâm lý còn khó dọn sạch hơn code**. Loại code này để lại càng nhiều, chi phí tái cấu trúc tương lai càng cao.
+### 11.3 Tính tuân thủ (viết thành linter / test được)
 
-**Khả năng mở rộng đến từ điểm mở rộng đúng**: Đổi phong cách → sửa prompt; Tiêu chí xét duyệt mới → sửa prompt; Thể loại mới → thêm tài liệu tham khảo; Loại subagent mới → thêm một dòng SubAgentConfig; Song song nhiều tiểu thuyết → nhiều tiến trình.
+- `flow.Route` phải là hàm thuần: cấm đọc Store / mọi IO
+- Trong thân hàm `runEnded` không được có lời gọi nào khởi động engine
+- Tình huống phán quyết mới phải thêm đồng bộ cặp Collect/Decide + kiểu Decision + ghi đĩa
+- Mã liên quan recovery chỉ được ở `host/resume.go` và `engine.planStartFallback`
 
-Kỷ luật duy nhất: **Khi có người muốn "làm Host thông minh hơn một chút", hãy hỏi trước "tại sao không làm LLM thông minh hơn một chút"**. Câu hỏi này không trả lời được lý do "Host phải làm", thì không thêm code vào Host.
+### 11.4 Lặp cải tiến chất lượng
+
+Sửa văn phong → sửa `<thư mục sách>/style/` (cấp người dùng) hoặc assets/voice.md (tích hợp), xác minh A/B bằng bộ đánh giá văn phong; thêm chiều xét duyệt → sửa editor.md (save_review nhận có cấu trúc); thêm tài liệu tham khảo → đấu dây tường minh ở ba chỗ (`tools.References` + `loadReferences` + ánh xạ inject của novel_context).
+
+**Thống kê phong cách cấp toàn sách (`internal/stylestat`)**: Host tạo cho mỗi cuốn một `StyleStatsIndex` duy nhất và inject tường minh vào `novel_context` và `commit_chapter`. Lần khởi động đầu khôi phục chỉ mục từ toàn bộ chương đã xong, sau đó cập nhật tăng dần cho chương mới/viết lại (mẫu câu/cụm từ tần suất cao/câu lặp chéo chương/hình thái cuối chương), cùng trạng thái sách thì dùng lại snapshot và inject `episodic_memory.style_stats`: editor phán theo số liệu, writer theo đó tự tránh. Eval offline vẫn gọi thẳng hàm thuần `Compute`. **Thống kê thuộc mã, phán xét thuộc LLM**.
+
+---
+
+## 12. Tổng kết
+
+> **Tầng sự kiện xác định, tầng ngữ nghĩa tự chủ.** Mô hình tự do ở nơi không thể kiểm chứng (viết gì, viết thế nào, phán thế nào), bị ràng buộc ở nơi kiểm chứng được (thứ tự, lũy đẳng, giai đoạn).
+
+Không task queue, không policy engine, không phiên thường trực. Chỉ có:
+
+- một vòng lặp Engine xác định tuần tự (~500 dòng, sáu đường đầu cuối được ghim)
+- một bảng quyết định Route (hàm thuần, đặc tả vét cạn 120.000 tổ hợp)
+- bốn hàm phán quyết Arbiter (sự kiện vào, quyết định có cấu trúc ra, ghi đĩa phát lại được)
+- ba loại Worker chức năng (context và mô hình riêng, lan can sự kiện không làm phiền)
+- 11 công cụ nguyên tử từng tệp, nhiều tệp thì thất bại tường minh/khôi phục lũy đẳng; trong đó commit dùng Saga lưu bền + một tệp checkpoint jsonl
+
+Lợi ích nâng cấp mô hình chảy về đâu thấy ngay: sáng tác tốt hơn (mọi đầu ra của Writer/Architect/Editor), phán quyết chính xác hơn (bốn tình huống Arbiter), tóm tắt tốt hơn (ctxpack) — tất cả đổi mô hình là có, vỏ không sửa dòng nào. Mặt điều khiển không hưởng lợi từ mô hình, vì **tra bảng không cần trí tuệ**; thứ nó cần là được chứng minh đúng, và nó đã được chứng minh.
+
+Độ cứng của quy trình là có chủ ý, có ghi giá, có để cửa: muốn thả thứ tự công cụ của writer → nới một đoạn prompt giao thức (bất biến được tầng công cụ đỡ); muốn phân công theo cung → Route thêm một dòng nhánh; muốn mở rộng năng lực phán quyết → thêm một cặp Collect/Decide. Mỗi lần nới đều có trọng tài (đặc tả vét cạn, đánh giá văn phong, phát lại decisions) — **quyết định cho mô hình bao nhiêu dây bằng bằng chứng, không bằng niềm tin**.
+
+Kỷ luật duy nhất: **ai muốn thêm một điểm quyết định thì đi qua phép chia ba trước — liệt kê được thì vào Route, biên rõ thì vào Arbiter, mở thì vào Worker**. Quyết định không thuộc cả ba thì hãy nghĩ lại xem nó có thật sự tồn tại không.

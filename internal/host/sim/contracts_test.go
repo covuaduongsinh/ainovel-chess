@@ -1,0 +1,77 @@
+package sim
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/voocel/agentcore"
+	"github.com/voocel/agentcore/llm"
+	"github.com/voocel/ainovel-cli/internal/llmcontract"
+)
+
+func TestSimulationContractsAreStrictReady(t *testing.T) {
+	for _, contract := range []llmcontract.Contract{sourceReportContract, synthesisContract} {
+		if err := llmcontract.ValidateStrictReady(contract.Schema); err != nil {
+			t.Fatalf("%s: %v", contract.Name, err)
+		}
+	}
+}
+
+type nativeSimulationModel struct {
+	response string
+	messages []agentcore.Message
+	config   agentcore.CallConfig
+}
+
+func (m *nativeSimulationModel) Capabilities() llm.Capabilities {
+	return llm.Capabilities{
+		Provider:   "openai",
+		Model:      "gpt-test",
+		Structured: llm.StructuredCapabilities{JSONSchema: llm.SupportYes, Strict: llm.SupportYes},
+	}
+}
+
+func (m *nativeSimulationModel) Generate(_ context.Context, messages []agentcore.Message, _ []agentcore.ToolSpec, opts ...agentcore.CallOption) (*agentcore.LLMResponse, error) {
+	m.messages = messages
+	m.config = agentcore.ResolveCallConfig(opts)
+	return &agentcore.LLMResponse{Message: agentcore.Message{
+		Role:       agentcore.RoleAssistant,
+		Content:    []agentcore.ContentBlock{agentcore.TextBlock(m.response)},
+		StopReason: agentcore.StopReasonStop,
+	}}, nil
+}
+
+func TestAnalyzeSourceUsesNativeSchema(t *testing.T) {
+	model := &nativeSimulationModel{response: validSourceReportJSON("Tóm tắt rõ ràng")}
+	report, err := AnalyzeSource(t.Context(), model, "Chỉ phân tích phương pháp viết.", scannedSource{})
+	if err != nil {
+		t.Fatalf("AnalyzeSource: %v", err)
+	}
+	if report.Summary == "" {
+		t.Fatal("summary rỗng")
+	}
+	format := model.config.ResponseFormat
+	if format == nil || format.JSONSchema == nil || format.JSONSchema.Name != sourceReportContract.Name {
+		t.Fatalf("response format = %#v", format)
+	}
+	if strings.Contains(model.messages[0].TextContent(), "<output-json-schema>") {
+		t.Fatalf("prompt native không được tiêm schema: %s", model.messages[0].TextContent())
+	}
+}
+
+func TestAnalyzeSourcePromptModeRepairsMissingRequiredFields(t *testing.T) {
+	model := &scriptedLLM{responses: []string{
+		`{}`,
+		validSourceReportJSON("Tóm tắt đã sửa"),
+	}}
+	report, err := AnalyzeSource(t.Context(), model, "Chỉ phân tích phương pháp viết.", scannedSource{})
+	if err != nil {
+		t.Fatalf("AnalyzeSource: %v", err)
+	}
+	if report.Summary != "Tóm tắt đã sửa" || model.calls.Load() != 2 {
+		t.Fatalf("thiếu trường thì phải phản hồi để tự sửa: report=%+v calls=%d", report, model.calls.Load())
+	}
+}
+
+var _ LLMChat = (*nativeSimulationModel)(nil)

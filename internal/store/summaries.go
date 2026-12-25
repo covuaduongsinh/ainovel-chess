@@ -3,23 +3,32 @@ package store
 import (
 	"fmt"
 	"os"
+	"sync"
 
 	"github.com/voocel/ainovel-cli/internal/domain"
 )
 
 // SummaryStore quản lý tóm tắt chương, cung, tập.
 type SummaryStore struct {
-	io      *IO
-	outline *OutlineStore // phụ thuộc chỉ đọc, dùng để lấy số lượng cung/tập
+	io         *IO
+	outline    *OutlineStore // phụ thuộc chỉ đọc, dùng để lấy số lượng cung/tập
+	titleMu    sync.RWMutex
+	titleCache map[int]string
 }
 
 func NewSummaryStore(io *IO, outline *OutlineStore) *SummaryStore {
-	return &SummaryStore{io: io, outline: outline}
+	return &SummaryStore{io: io, outline: outline, titleCache: make(map[int]string)}
 }
 
 // SaveSummary lưu tóm tắt chương vào summaries/{ch}.json.
 func (s *SummaryStore) SaveSummary(sum domain.ChapterSummary) error {
-	return s.io.WriteJSON(fmt.Sprintf("summaries/%02d.json", sum.Chapter), sum)
+	if err := s.io.WriteJSON(fmt.Sprintf("summaries/%02d.json", sum.Chapter), sum); err != nil {
+		return err
+	}
+	s.titleMu.Lock()
+	s.titleCache[sum.Chapter] = sum.Title
+	s.titleMu.Unlock()
+	return nil
 }
 
 // LoadSummary đọc tóm tắt của chương được chỉ định.
@@ -32,6 +41,28 @@ func (s *SummaryStore) LoadSummary(chapter int) (*domain.ChapterSummary, error) 
 		return nil, err
 	}
 	return &sum, nil
+}
+
+// LoadSummaryTitle đọc tiêu đề chương và cache trong tiến trình. Tiêu đề chỉ đổi khi SaveSummary,
+// không cần giải mã lặp lại cùng một tóm tắt chương.
+func (s *SummaryStore) LoadSummaryTitle(chapter int) (string, error) {
+	s.titleMu.RLock()
+	title, ok := s.titleCache[chapter]
+	s.titleMu.RUnlock()
+	if ok {
+		return title, nil
+	}
+	s.titleMu.Lock()
+	defer s.titleMu.Unlock()
+	if title, ok := s.titleCache[chapter]; ok {
+		return title, nil
+	}
+	sum, err := s.LoadSummary(chapter)
+	if err != nil || sum == nil {
+		return "", err
+	}
+	s.titleCache[chapter] = sum.Title
+	return sum.Title, nil
 }
 
 // LoadRecentSummaries tải tóm tắt của count chương gần nhất trước chương current.
@@ -55,16 +86,22 @@ func (s *SummaryStore) SaveArcSummary(sum domain.ArcSummary) error {
 	return s.io.WriteJSON(fmt.Sprintf("summaries/arc-v%02da%02d.json", sum.Volume, sum.Arc), sum)
 }
 
-// HasArcSummary kiểm tra cung được chỉ định đã có tóm tắt chưa. Khi đọc thất bại, xử lý như "chưa lưu".
-func (s *SummaryStore) HasArcSummary(volume, arc int) bool {
+// HasArcSummary kiểm tra cung được chỉ định đã có tóm tắt chưa.
+func (s *SummaryStore) HasArcSummary(volume, arc int) (bool, error) {
 	sum, err := s.LoadArcSummary(volume, arc)
-	return err == nil && sum != nil
+	if err != nil {
+		return false, err
+	}
+	return sum != nil, nil
 }
 
-// HasVolumeSummary kiểm tra tập được chỉ định đã có tóm tắt chưa. Khi đọc thất bại, xử lý như "chưa lưu".
-func (s *SummaryStore) HasVolumeSummary(volume int) bool {
+// HasVolumeSummary kiểm tra tập được chỉ định đã có tóm tắt chưa.
+func (s *SummaryStore) HasVolumeSummary(volume int) (bool, error) {
 	sum, err := s.LoadVolumeSummary(volume)
-	return err == nil && sum != nil
+	if err != nil {
+		return false, err
+	}
+	return sum != nil, nil
 }
 
 // LoadArcSummary đọc tóm tắt của cung được chỉ định.
@@ -129,7 +166,7 @@ func (s *SummaryStore) LoadAllVolumeSummaries() ([]domain.VolumeSummary, error) 
 }
 
 // FindCharacterAppearances tìm kiếm hàng loạt số chương xuất hiện cuối cùng của nhiều nhân vật.
-func (s *SummaryStore) FindCharacterAppearances(names []string, endChapter, recentWindow int) map[string]int {
+func (s *SummaryStore) FindCharacterAppearances(names []string, endChapter, recentWindow int) (map[string]int, error) {
 	result := make(map[string]int, len(names))
 	remaining := make(map[string]struct{}, len(names))
 	for _, n := range names {
@@ -140,7 +177,10 @@ func (s *SummaryStore) FindCharacterAppearances(names []string, endChapter, rece
 			break
 		}
 		sum, err := s.LoadSummary(ch)
-		if err != nil || sum == nil {
+		if err != nil {
+			return nil, err
+		}
+		if sum == nil {
 			continue
 		}
 		for _, c := range sum.Characters {
@@ -150,7 +190,7 @@ func (s *SummaryStore) FindCharacterAppearances(names []string, endChapter, rece
 			}
 		}
 	}
-	return result
+	return result, nil
 }
 
 func (s *SummaryStore) volumeCount() int {

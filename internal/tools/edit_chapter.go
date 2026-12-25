@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/voocel/agentcore/schema"
 	agentcoretools "github.com/voocel/agentcore/tools"
@@ -18,7 +19,7 @@ import (
 //
 // Cam kết lưu đĩa: chỉ sửa drafts/{ch:02d}.draft.md, cấm sửa trực tiếp chapters/ (bản cuối do commit_chapter độc quyền).
 // Ngữ nghĩa Seed: drafts không tồn tại nhưng chapters có → tự động sao chép chapters vào drafts làm điểm khởi đầu.
-// Kiểm tra quyền sở hữu: khi chương đã hoàn thành phải nằm trong hàng đợi PendingRewrites, nếu không thì từ chối.
+// Kiểm tra quyền sở hữu: chỉ cho sửa chương đã hoàn thành và nằm trong hàng đợi PendingRewrites.
 //
 // Công cụ này là lớp bao mỏng của agentcore.EditTool, logic tìm-thay thế (khớp chịu lỗi đa cấp, đầu ra diff, giữ nguyên dòng cuối/BOM)
 // đều tái sử dụng từ triển khai thượng nguồn.
@@ -45,11 +46,17 @@ func (t *EditChapterTool) ReadOnly(_ json.RawMessage) bool { return false }
 func (t *EditChapterTool) ConcurrencySafe(_ json.RawMessage) bool { return false }
 
 // ActivityDescription cung cấp mô tả hoạt động của công cụ hiện tại cho UI/log.
-func (t *EditChapterTool) ActivityDescription(_ json.RawMessage) string { return "Chỉnh sửa bản nháp chương" }
+func (t *EditChapterTool) ActivityDescription(_ json.RawMessage) string {
+	return "Chỉnh sửa bản nháp chương"
+}
 
 func (t *EditChapterTool) Description() string {
-	return "Thay thế chuỗi điểm định trong bản nháp chương (ưu tiên cho cảnh trau chuốt, tiết kiệm token hơn viết lại toàn chương draft_chapter)." +
+	return "Chỉ thay thế chuỗi tại chỗ cho bản nháp của chương đã hoàn thành và đã vào hàng đợi PendingRewrites (ưu tiên cho trau chuốt, đỡ tốn token hơn draft_chapter viết lại cả chương). " +
+		"Cấm dùng công cụ này cho bản nháp đầu của chương mới; bản nháp đầu có lỗi nặng hãy gọi draft_chapter(mode=\"write\") ghi đè cả chương. " +
 		"Tìm old_string và thay bằng new_string, yêu cầu khớp chính xác và duy nhất (nhiều chỗ khớp cần replace_all=true)." +
+		"old_string phải sao chép nguyên văn từ kết quả read_chapter(source=\"draft\") gần nhất, cấm tái dựng nguyên văn theo trí nhớ; " +
+		"lưu ý giá trị trả về là chuỗi JSON, \\n phải khôi phục thành xuống dòng thật. Sau khi draft_chapter viết lại bản nháp phải read_chapter lại rồi mới sửa. " +
+		"Lỗi khớp thất bại sẽ kèm đoạn gần giống nhất trong bản nháp, hãy sao chép nguyên văn từ đoạn đó rồi thử lại. " +
 		"Ghi vào drafts/{ch}.draft.md; khi drafts không tồn tại tự động gieo hạt từ chapters." +
 		"Từ chối thực thi khi chương đã hoàn thành và không nằm trong hàng đợi PendingRewrites. Mỗi lần gọi chỉ sửa một chỗ, sửa nhiều chỗ hãy gọi nhiều lần."
 }
@@ -82,18 +89,46 @@ func (t *EditChapterTool) Execute(ctx context.Context, args json.RawMessage) (js
 	if a.OldString == a.NewString {
 		return nil, fmt.Errorf("old_string và new_string giống nhau, không cần sửa: %w", errs.ErrToolArgs)
 	}
+	if err := t.store.Progress.ValidateChapterWork(a.Chapter); err != nil {
+		return nil, err
+	}
 
-	// kiểm tra quyền sở hữu: chương đã hoàn thành phải nằm trong hàng đợi viết lại, tránh làm ô nhiễm bản cuối
-	if t.store.Progress.IsChapterCompleted(a.Chapter) {
-		progress, _ := t.store.Progress.Load()
-		if progress == nil || !slices.Contains(progress.PendingRewrites, a.Chapter) {
-			return nil, fmt.Errorf("chương %d đã hoàn thành và không nằm trong hàng đợi PendingRewrites, không thể chỉnh sửa; muốn sửa hãy để editor thẩm định kích hoạt viết lại/trau chuốt trước: %w", a.Chapter, errs.ErrToolPrecondition)
-		}
+	// Kiểm tra quyền sở hữu: thi hành cơ học giao thức writer. Bản nháp đầu của chương mới chỉ được ghi đè cả chương, không thể dựa vào
+	// việc mô hình tự tuân prompt rồi vẫn phơi ra đường sửa chính xác mong manh.
+	completed, err := t.store.Progress.IsChapterCompleted(a.Chapter)
+	if err != nil {
+		return nil, fmt.Errorf("load progress: %w: %w", errs.ErrStoreRead, err)
+	}
+	if !completed {
+		return nil, fmt.Errorf("chương %d chưa hoàn thành, bản nháp đầu cấm dùng edit_chapter; có lỗi nặng hãy gọi draft_chapter(mode=\"write\", chapter=%d) ghi đè cả chương: %w", a.Chapter, a.Chapter, errs.ErrToolPrecondition)
+	}
+	progress, err := t.store.Progress.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load progress: %w: %w", errs.ErrStoreRead, err)
+	}
+	if progress == nil || !slices.Contains(progress.PendingRewrites, a.Chapter) {
+		return nil, fmt.Errorf("chương %d đã hoàn thành và không nằm trong hàng đợi PendingRewrites, không thể chỉnh sửa; muốn sửa hãy để editor thẩm định kích hoạt viết lại/trau chuốt trước: %w", a.Chapter, errs.ErrToolPrecondition)
+	}
+	if err := EnsureChapterExpanded(t.store, a.Chapter); err != nil {
+		return nil, err
 	}
 
 	// Seed: khi drafts không tồn tại sao chép từ chapters làm điểm khởi đầu
 	if err := t.ensureDraft(a.Chapter); err != nil {
 		return nil, err
+	}
+
+	// edit của agentcore v1.8.3 sau khi khớp chính xác và khớp lỏng đều thất bại sẽ, với old_string từ ba dòng trở lên,
+	// neo theo dòng đầu cuối rồi thay cả khối, phần chính văn lệch ở giữa bị xóa âm thầm (upstream v1.8.5 đã bỏ cấp này).
+	// Loại sửa nhiều dòng này phải trúng nguyên văn bản nháp, không giao cho upstream đoán.
+	if old := strings.ReplaceAll(a.OldString, "\r\n", "\n"); strings.Count(strings.TrimSuffix(old, "\n"), "\n") >= 2 {
+		draft, err := t.store.Drafts.LoadDraft(a.Chapter)
+		if err != nil {
+			return nil, fmt.Errorf("load draft: %w: %w", errs.ErrStoreRead, err)
+		}
+		if !strings.Contains(strings.ReplaceAll(draft, "\r\n", "\n"), old) {
+			return nil, fmt.Errorf("old_string nhiều dòng không xuất hiện nguyên văn trong bản nháp chương %d: hãy read_chapter(source=\"draft\") lại rồi sao chép nguyên văn, hoặc chỉ sửa một hai dòng: %w", a.Chapter, errs.ErrToolPrecondition)
+		}
 	}
 
 	// ủy thác cho agentcore.EditTool hoàn thành tìm-thay thế

@@ -6,13 +6,13 @@ import (
 )
 
 func TestBuildSnapshot_FieldOverridePrecedence(t *testing.T) {
-	// thấp→cao: defaults đặt 3000-6000, project ghi đè thành 1200-1600; ưu tiên cao thắng.
+	// thấp→cao: defaults đặt tu tiên, project ghi đè thành đô thị; ưu tiên cao thắng.
 	snap := BuildSnapshot([]Candidate{
-		{Source: "system_defaults", Structured: Structured{ChapterWords: &WordRange{Min: 3000, Max: 6000}}},
-		{Source: "project:a.md", Structured: Structured{ChapterWords: &WordRange{Min: 1200, Max: 1600}}},
+		{Source: "system_defaults", Structured: Structured{Genre: "tu tiên"}},
+		{Source: "project:a.md", Structured: Structured{Genre: "đô thị"}},
 	})
-	if snap.Structured.ChapterWords == nil || snap.Structured.ChapterWords.Min != 1200 || snap.Structured.ChapterWords.Max != 1600 {
-		t.Fatalf("kỳ vọng project ghi đè defaults, nhận %+v", snap.Structured.ChapterWords)
+	if snap.Structured.Genre != "đô thị" {
+		t.Fatalf("kỳ vọng project ghi đè defaults, nhận %q", snap.Structured.Genre)
 	}
 	if snap.Status != StatusReady {
 		t.Fatalf("kỳ vọng ready, nhận %s", snap.Status)
@@ -23,45 +23,21 @@ func TestBuildSnapshot_FieldOverridePrecedence(t *testing.T) {
 }
 
 func TestBuildSnapshot_EmptyAndZeroAreAbsent(t *testing.T) {
-	// Bộ chuẩn hóa nhả placeholder: genre:"", chapter_words{0,0}, phần tử chuỗi rỗng — đều phải coi là thiếu, không ghi đè giá trị thật ưu tiên thấp.
+	// Bộ chuẩn hóa nhả placeholder: genre:"", phần tử chuỗi rỗng — đều phải coi là thiếu, không ghi đè giá trị thật ưu tiên thấp.
 	snap := BuildSnapshot([]Candidate{
 		{Source: "system_defaults", Structured: Structured{
-			Genre:        "tu tiên",
-			ChapterWords: &WordRange{Min: 3000, Max: 6000},
+			Genre: "tu tiên",
 		}},
 		{Source: "startup_prompt", Structured: Structured{
-			Genre:            "",                        // placeholder chuỗi rỗng → không ghi đè
-			ChapterWords:     &WordRange{Min: 0, Max: 0}, // giá trị 0 → không ghi đè
-			ForbiddenPhrases: []string{"", "  "},         // toàn rỗng → loại bỏ
+			Genre:            "",                 // placeholder chuỗi rỗng → không ghi đè
+			ForbiddenPhrases: []string{"", "  "}, // toàn rỗng → loại bỏ
 		}},
 	})
 	if snap.Structured.Genre != "tu tiên" {
 		t.Fatalf("genre rỗng không nên ghi đè, kỳ vọng tu tiên, nhận %q", snap.Structured.Genre)
 	}
-	if snap.Structured.ChapterWords == nil || snap.Structured.ChapterWords.Min != 3000 {
-		t.Fatalf("chapter_words giá trị 0 không nên ghi đè, nhận %+v", snap.Structured.ChapterWords)
-	}
 	if len(snap.Structured.ForbiddenPhrases) != 0 {
 		t.Fatalf("forbidden_phrases toàn rỗng phải bị loại bỏ, nhận %v", snap.Structured.ForbiddenPhrases)
-	}
-}
-
-func TestBuildSnapshot_UpperBoundOnly(t *testing.T) {
-	// "mỗi chương đừng quá 2500 chữ" → {min:0, max:2500}, min:0 hợp lệ nghĩa là không có cận dưới.
-	snap := BuildSnapshot([]Candidate{
-		{Source: "startup_prompt", Structured: Structured{ChapterWords: &WordRange{Min: 0, Max: 2500}}},
-	})
-	if snap.Structured.ChapterWords == nil || snap.Structured.ChapterWords.Max != 2500 {
-		t.Fatalf("chỉ-cận-trên phải được giữ, nhận %+v", snap.Structured.ChapterWords)
-	}
-}
-
-func TestBuildSnapshot_InvalidRangeDropped(t *testing.T) {
-	snap := BuildSnapshot([]Candidate{
-		{Source: "x", Structured: Structured{ChapterWords: &WordRange{Min: 5000, Max: 1000}}},
-	})
-	if snap.Structured.ChapterWords != nil {
-		t.Fatalf("khoảng min>max bất hợp lệ phải bị loại bỏ, nhận %+v", snap.Structured.ChapterWords)
 	}
 }
 
@@ -95,14 +71,14 @@ func TestBuildSnapshot_FatigueWordsMergeByWord(t *testing.T) {
 
 func TestBuildSnapshot_DegradedPropagates(t *testing.T) {
 	snap := BuildSnapshot([]Candidate{
-		{Source: "system_defaults", Structured: Structured{ChapterWords: &WordRange{Min: 3000, Max: 6000}}},
+		{Source: "system_defaults", Structured: Structured{FatigueWords: map[string]int{"bỗng nhiên": 1}}},
 		{Source: "project:bad.md", Preferences: "văn gốc giáng cấp", Degraded: true},
 	})
 	if snap.Status != StatusDegraded {
 		t.Fatalf("bất kỳ nguồn nào giáng cấp thì status=degraded, nhận %s", snap.Status)
 	}
 	// Nguồn giáng cấp vẫn vào dưới dạng raw preferences, không chặn; structured của các nguồn khác như thường.
-	if snap.Structured.ChapterWords == nil {
+	if len(snap.Structured.FatigueWords) == 0 {
 		t.Fatalf("giáng cấp không nên ảnh hưởng structured của nguồn khác")
 	}
 	if !strings.Contains(snap.Preferences, "văn gốc giáng cấp") {
@@ -112,9 +88,6 @@ func TestBuildSnapshot_DegradedPropagates(t *testing.T) {
 
 func TestSystemDefaults_MatchesLegacyDefaultMD(t *testing.T) {
 	d := SystemDefaults().Structured
-	if d.ChapterWords == nil || d.ChapterWords.Min != 3000 || d.ChapterWords.Max != 6000 {
-		t.Fatalf("số chữ mặc định phải là 3000-6000, nhận %+v", d.ChapterWords)
-	}
 	if len(d.ForbiddenPhrases) != 4 {
 		t.Fatalf("cụm cấm mặc định phải có 4 mục, nhận %d", len(d.ForbiddenPhrases))
 	}

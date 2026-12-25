@@ -223,7 +223,7 @@ mặc định **không** ghi đè nên chạy lại chỉ lấp chỗ trống ·
 ## Hành vi
 
 - **Ghi nguyên tử** (temp + fsync + rename), đầu ra mặc định `{novelDir}/truyen-tranh/`.
-- **guardExclusive** — không chạy chồng với Coordinator; Web hủy qua `POST /api/job/cancel`,
+- **guardExclusive** — không chạy chồng với engine sáng tác; Web hủy qua `POST /api/job/cancel`,
   TUI bằng `Esc`.
 - **Bỏ qua mềm từng chương/khung** — một chương hỏng không làm sập cả lần chạy.
 - **Chạy lại tăng dần** — không `--overwrite` thì bỏ qua tệp đã có, kể cả bước LLM.

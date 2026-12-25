@@ -73,10 +73,9 @@ Tương đương với việc chỉnh trực tiếp `~/.ainovel/config.json` (đ
     }
   },
   "roles": {
-    "writer":      { "provider": "claude-code", "model": "claude-opus-4-8",   "reasoning_effort": "high" },
-    "architect":   { "provider": "claude-code", "model": "claude-opus-4-8",   "reasoning_effort": "high" },
-    "editor":      { "provider": "claude-code", "model": "claude-sonnet-4-6", "reasoning_effort": "medium" },
-    "coordinator": { "provider": "claude-code", "model": "claude-sonnet-4-6", "reasoning_effort": "medium" }
+    "writer":    { "provider": "claude-code", "model": "claude-opus-4-8",   "reasoning_effort": "high" },
+    "architect": { "provider": "claude-code", "model": "claude-opus-4-8",   "reasoning_effort": "high" },
+    "editor":    { "provider": "claude-code", "model": "claude-sonnet-4-6", "reasoning_effort": "medium" }
   }
 }
 ```
@@ -88,19 +87,21 @@ Tương đương với việc chỉnh trực tiếp `~/.ainovel/config.json` (đ
 ## 4. Preset "cân bằng" (tự động chọn model)
 
 Preset ưu tiên **chất lượng** ở nơi quan trọng (viết prose, dựng thế giới) và **tiết kiệm**
-cho điều phối/xét duyệt. Nguồn sự thật: `bootstrap.BalancedClaudeRoles()`.
+cho xét duyệt. Nguồn sự thật: `bootstrap.BalancedClaudeRoles()`.
 
 | Vai trò | Model | Cường độ suy luận |
 |---|---|---|
 | Writer | `claude-opus-4-8` | high |
 | Architect | `claude-opus-4-8` | high |
 | Editor | `claude-sonnet-4-6` | medium |
-| Coordinator | `claude-sonnet-4-6` | medium |
+
+Model mặc định (dùng cho Arbiter) đổi theo vai Writer. Vai `coordinator` cũ không còn; nếu
+config cũ còn khai vai này thì bị bỏ qua kèm cảnh báo.
 
 Có ba cách áp preset này:
 
 - **Wizard**: đồng ý "bật preset tự-chọn cân bằng" khi thiết lập lần đầu.
-- **TUI**: gõ `/model auto` — áp preset cho cả 4 vai, in sự kiện SYSTEM xác nhận
+- **TUI**: gõ `/model auto` — áp preset cho 3 vai và model mặc định, in sự kiện SYSTEM xác nhận
   (xem `applyModelAutoPreset` trong
   [internal/entry/tui/command_model.go](../internal/entry/tui/command_model.go)).
 - **Web**: bấm nút **"Tự chọn (Claude cân bằng)"** trong bảng Mô hình — gọi

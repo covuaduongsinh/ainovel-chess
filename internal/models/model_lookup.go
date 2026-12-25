@@ -2,11 +2,6 @@ package models
 
 import "strings"
 
-// SameModelID kiểm tra hai định danh mô hình có trỏ đến cùng một mô hình chuẩn không (bỏ qua hậu tố ngày, chữ hoa/thường, sự khác biệt dấu chấm/gạch ngang).
-func SameModelID(a, b string) bool {
-	return modelLookupMatches(normalizeModelLookupID(a), normalizeModelLookupID(b))
-}
-
 func lookupModelEntry(models []ModelEntry, providerName, modelID string) (ModelEntry, bool) {
 	providerName = strings.ToLower(strings.TrimSpace(providerName))
 	targetID := normalizeModelLookupID(modelID)

@@ -7,6 +7,47 @@ import (
 	"strings"
 )
 
+// UnverifiedReviewRevisions hiển thị các phiên bản làm lại chưa được kiểm lại theo vấn đề gốc, không tự động giao việc.
+func UnverifiedReviewRevisions(snap *Snapshot) []Finding {
+	var findings []Finding
+	for _, review := range snap.Reviews {
+		chapters := review.UnverifiedChapters()
+		if len(chapters) == 0 {
+			continue
+		}
+		findings = append(findings, Finding{
+			Rule: "UnverifiedReviewRevisions", Category: CatQuality, Severity: SevWarning,
+			Confidence: ConfHigh, AutoLevel: AutoNone, Target: "quality.review",
+			Title:      fmt.Sprintf("Sau thẩm định chương %d còn %d chương làm lại chưa được kiểm lại", review.Chapter, len(chapters)),
+			Evidence:   fmt.Sprintf("Chương đã sửa: %v; kết luận thẩm định gốc vẫn thuộc về nội dung trước khi sửa", chapters),
+			Suggestion: "Xem revised_chapters của thẩm định gốc cùng nội dung hiện tại; hoàn thành sách chỉ có nghĩa việc viết và tóm tắt đã kết thúc, không có nghĩa các sửa đổi này đã được nghiệm thu lại. Kiểm tra thủ công khi cần, không tự động thẩm định vòng lặp.",
+		})
+	}
+	return findings
+}
+
+// UnresolvedReviewRecheck hiển thị các vấn đề còn tồn tại sau một lần kiểm lại, không tự giao vòng làm lại thứ hai.
+func UnresolvedReviewRecheck(snap *Snapshot) []Finding {
+	var findings []Finding
+	for _, r := range snap.Reviews {
+		if r.Recheck == nil || r.Recheck.Result == nil || len(r.Recheck.Result.UnresolvedIssues) == 0 {
+			continue
+		}
+		var evidence []string
+		for _, issue := range r.Recheck.Result.UnresolvedIssues {
+			evidence = append(evidence, fmt.Sprintf("vấn đề gốc %d: %s", issue.Issue, issue.Evidence))
+		}
+		findings = append(findings, Finding{
+			Rule: "UnresolvedReviewRecheck", Category: CatQuality, Severity: SevWarning,
+			Confidence: ConfHigh, AutoLevel: AutoNone, Target: "quality.review",
+			Title:      fmt.Sprintf("Kiểm lại phần làm lại của thẩm định chương %d vẫn còn %d mục chưa giải quyết", r.Chapter, len(evidence)),
+			Evidence:   strings.Join(evidence, "; "),
+			Suggestion: "Xem recheck.result của thẩm định gốc cùng nội dung tương ứng, tự quyết có sửa tiếp không; một lần kiểm lại không tự động làm lại theo vòng lặp.",
+		})
+	}
+	return findings
+}
+
 // ChronicLowDimension phát hiện một chiều thẩm định liên tục điểm thấp qua nhiều chương.
 func ChronicLowDimension(snap *Snapshot) []Finding {
 	if len(snap.Reviews) < 2 {

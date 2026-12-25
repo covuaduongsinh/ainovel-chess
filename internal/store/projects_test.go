@@ -4,17 +4,23 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/voocel/ainovel-cli/internal/domain"
 )
 
-// mkProject dựng một thư mục dự án tối thiểu (có progress.json) bên trong root.
+// mkProject dựng một thư mục dự án tối thiểu (có progress.json và book.json) bên trong root.
 func mkProject(t *testing.T, root, slug, novelName string) string {
 	t.Helper()
 	dir := filepath.Join(root, slug)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("MkdirAll %s: %v", dir, err)
 	}
-	if err := NewStore(dir).Progress.Init(novelName, 10); err != nil {
+	st := NewStore(dir)
+	if err := st.Progress.Init(10); err != nil {
 		t.Fatalf("Progress.Init %s: %v", dir, err)
+	}
+	if err := st.Book.Save(domain.BookMetadata{Title: novelName, Synopsis: "Tóm lược thử"}); err != nil {
+		t.Fatalf("Book.Save %s: %v", dir, err)
 	}
 	return dir
 }
@@ -78,12 +84,12 @@ func TestRenameUpdatesNameAndDir(t *testing.T) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("thư mục cũ phải biến mất, err=%v", err)
 	}
-	p, err := NewStore(newDir).Progress.Load()
-	if err != nil || p == nil {
-		t.Fatalf("Progress.Load sau khi đổi tên: p=%v err=%v", p, err)
+	book, err := NewStore(newDir).Book.Load()
+	if err != nil || book == nil {
+		t.Fatalf("Book.Load sau khi đổi tên: book=%v err=%v", book, err)
 	}
-	if p.NovelName != "Kiếm Khách Phương Nam" {
-		t.Fatalf("novelName chưa cập nhật, got %q", p.NovelName)
+	if book.Title != "Kiếm Khách Phương Nam" {
+		t.Fatalf("tên sách chưa cập nhật, got %q", book.Title)
 	}
 }
 

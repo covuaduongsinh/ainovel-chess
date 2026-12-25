@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"strings"
 
 	"github.com/voocel/agentcore/schema"
 	"github.com/voocel/ainovel-cli/internal/domain"
+	"github.com/voocel/ainovel-cli/internal/errs"
+	"github.com/voocel/ainovel-cli/internal/flow"
 	"github.com/voocel/ainovel-cli/internal/store"
 )
 
@@ -51,15 +55,30 @@ func (t *SaveVolumeSummaryTool) Execute(_ context.Context, args json.RawMessage)
 	if a.Volume <= 0 {
 		return nil, fmt.Errorf("volume must be > 0")
 	}
-
+	if strings.TrimSpace(a.Title) == "" || strings.TrimSpace(a.Summary) == "" {
+		return nil, fmt.Errorf("title and summary are required: %w", errs.ErrToolArgs)
+	}
 	volSummary := domain.VolumeSummary{
 		Volume:    a.Volume,
 		Title:     a.Title,
 		Summary:   a.Summary,
 		KeyEvents: a.KeyEvents,
 	}
-	if err := t.store.Summaries.SaveVolumeSummary(volSummary); err != nil {
-		return nil, fmt.Errorf("save volume summary: %w", err)
+	existing, err := t.store.Summaries.LoadVolumeSummary(a.Volume)
+	if err != nil {
+		return nil, fmt.Errorf("load volume summary: %w: %w", errs.ErrStoreRead, err)
+	}
+	if existing != nil {
+		if !reflect.DeepEqual(*existing, volSummary) {
+			return nil, fmt.Errorf("tóm tắt tập %d đã tồn tại và nội dung khác, từ chối ghi đè: %w", a.Volume, errs.ErrToolConflict)
+		}
+	} else {
+		if err := requireAggregateTarget(t.store, flow.AggregateVolumeSummary, a.Volume, 0, 0); err != nil {
+			return nil, err
+		}
+		if err := t.store.Summaries.SaveVolumeSummary(volSummary); err != nil {
+			return nil, fmt.Errorf("save volume summary: %w: %w", errs.ErrStoreWrite, err)
+		}
 	}
 
 	if _, err := t.store.Checkpoints.AppendArtifact(
@@ -69,7 +88,17 @@ func (t *SaveVolumeSummaryTool) Execute(_ context.Context, args json.RawMessage)
 		return nil, fmt.Errorf("checkpoint volume summary: %w", err)
 	}
 
-	return json.Marshal(map[string]any{
-		"saved": true, "type": "volume_summary", "volume": a.Volume,
-	})
+	result := map[string]any{"saved": true, "type": "volume_summary", "volume": a.Volume}
+	// Điểm kích hoạt hoàn kết của đường chính thu quan: mảnh ghép cuối của bộ ba kết thúc tập là tóm tắt tập, ghi đĩa xong nếu cả sách
+	// đã đủ điều kiện hoàn kết thì MarkComplete tại chỗ (kiểm tra hoàn kết luôn diễn ra trong công cụ ghi sự kiện cuối cùng,
+	// cùng mô hình với commit_chapter; vị từ xem layeredComplete trong commit_chapter.go).
+	complete, err := ReconcileLayeredCompletion(t.store)
+	if err != nil {
+		return nil, fmt.Errorf("reconcile book completion: %w", err)
+	}
+	if complete {
+		result["book_complete"] = true
+	}
+
+	return json.Marshal(result)
 }

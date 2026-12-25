@@ -6,16 +6,18 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/voocel/ainovel-cli/internal/domain"
 )
 
 func TestRenderEPUB_StructuralInvariants(t *testing.T) {
 	data, err := renderEPUB(
-		"Ánh Chớp",
+		domain.BookMetadata{Title: "Ánh Chớp", Synopsis: "Chàng trai truy tìm sự thật nơi ranh giới sáng tối."},
 		[]int{1, 2},
 		chapterTitleIndex{1: "Người về đêm mưa", 2: "Bình minh"},
 		nil,
 		map[int]string{
-			1: "# 第 1 章 Người về đêm mưa\n\nHắn nhìn ra ngoài cửa sổ.\n\nĐoạn hai.",
+			1: "# Chương 1: Người về đêm mưa\n\nHắn nhìn ra ngoài cửa sổ.\n\nĐoạn hai.",
 			2: "Cô ấy mở cửa.",
 		},
 	)
@@ -87,6 +89,7 @@ func TestRenderEPUB_StructuralInvariants(t *testing.T) {
 		"<spine>", "</spine>",
 		"urn:uuid:",
 		"<dc:title>Ánh Chớp</dc:title>",
+		"<dc:description>Chàng trai truy tìm sự thật nơi ranh giới sáng tối.</dc:description>",
 		`href="chapter001.xhtml"`,
 		`href="chapter002.xhtml"`,
 		`idref="ch001"`,
@@ -111,7 +114,7 @@ func TestRenderEPUB_StructuralInvariants(t *testing.T) {
 	if !strings.Contains(ch1, "<p>Đoạn hai.</p>") {
 		t.Errorf("chapter1 missing paragraph 2: %s", ch1)
 	}
-	if strings.Contains(ch1, "# 第 1 章") {
+	if strings.Contains(ch1, "# Chương 1") {
 		t.Errorf("chapter1 should have stripped markdown header: %s", ch1)
 	}
 
@@ -127,7 +130,7 @@ func TestRenderEPUB_StructuralInvariants(t *testing.T) {
 
 func TestRenderEPUB_HTMLEscape(t *testing.T) {
 	data, err := renderEPUB(
-		"A & B", // & phai duoc escape
+		domain.BookMetadata{Title: "A & B", Synopsis: "E < F & G"}, // ky tu dac biet phai duoc escape
 		[]int{1},
 		chapterTitleIndex{1: "C \"D\""},
 		nil,
@@ -154,6 +157,9 @@ func TestRenderEPUB_HTMLEscape(t *testing.T) {
 	if !strings.Contains(files["OEBPS/content.opf"], "<dc:title>A &amp; B</dc:title>") {
 		t.Errorf("opf should escape & in title")
 	}
+	if !strings.Contains(files["OEBPS/content.opf"], "<dc:description>E &lt; F &amp; G</dc:description>") {
+		t.Errorf("opf should escape synopsis")
+	}
 }
 
 // TestRenderEPUB_LayeredVolume Kiem tra de cuong phan tang chi chen phan cach tap o dau tap, phan cach cung khong bao gio xuat hien.
@@ -163,7 +169,7 @@ func TestRenderEPUB_LayeredVolume(t *testing.T) {
 		2: {VolumeIdx: 1, VolumeTitle: "Khởi nguyên"},
 	}
 	data, err := renderEPUB(
-		"X",
+		domain.BookMetadata{Title: "X", Synopsis: "Giới thiệu"},
 		[]int{1, 2},
 		chapterTitleIndex{1: "A", 2: "B"},
 		locs,
@@ -197,7 +203,7 @@ func TestRenderEPUB_LayeredVolume(t *testing.T) {
 
 func TestRenderEPUB_NoCoverWhenNoTitle(t *testing.T) {
 	data, err := renderEPUB(
-		"", []int{1},
+		domain.BookMetadata{}, []int{1},
 		chapterTitleIndex{1: "Chương duy nhất"},
 		nil,
 		map[int]string{1: "Nội dung."},

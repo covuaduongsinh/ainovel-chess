@@ -32,4 +32,7 @@ type AgentUsageTotals struct {
 	Cost         float64 `json:"cost_usd"`
 	Saved        float64 `json:"saved_usd"`
 	CacheCapable bool    `json:"cache_capable"`
+	// CacheBreaks là số lần đứt chuỗi cache do phát hiện trực tiếp (tiền tố không ngắn đi mà tỷ lệ trúng tụt đột ngột).
+	// Chỉ cộng dồn trên đường thời gian thực, session replay không phát hiện lại.
+	CacheBreaks int `json:"cache_breaks,omitempty"`
 }

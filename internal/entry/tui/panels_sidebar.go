@@ -26,6 +26,15 @@ func renderStateContent(snap host.UISnapshot, contentW int) string {
 	overview.WriteString(renderField("Trạng thái", snapshotRuntimeStateLabel(snap.RuntimeState)))
 	overview.WriteString(renderField("Giai đoạn", snapshotPhaseLabel(snap.Phase)))
 	overview.WriteString(renderField("Luồng", snapshotFlowLabel(snap.Flow)))
+	if snap.AdvanceMode == "review" {
+		advance := "Duyệt từng chương"
+		if snap.AdvancePermitChapter > 0 {
+			advance = fmt.Sprintf("Đã cho qua ch.%d", snap.AdvancePermitChapter)
+		}
+		overview.WriteString(renderField("Tiến chương", advance))
+	} else if snap.AdvanceMode == "auto" {
+		overview.WriteString(renderField("Tiến chương", "Tự động"))
+	}
 	if snap.Layered {
 		overview.WriteString(renderField("Đã hoàn thành", fmt.Sprintf("%d chương", snap.CompletedCount)))
 		// Quy hoạch động phân tầng: cột phải chỉ hiển thị các chương đã mở rộng của cung hiện tại, "Đã quy hoạch" cũng dùng cùng tiêu chí,
@@ -81,6 +90,10 @@ func renderStateContent(snap host.UISnapshot, contentW int) string {
 		sections = append(sections, renderSidebarSection("Can thiệp",
 			renderHighlightField("Đang chờ", truncate(snap.PendingSteer, contentW-10)), contentW))
 	}
+	if snap.HasAdvanceHold {
+		sections = append(sections, renderSidebarSection("Dừng duyệt",
+			renderHighlightField("Chờ", truncate(snap.AdvanceHoldReason, contentW-10)), contentW))
+	}
 
 	if body := renderUsageSidebar(snap, contentW); body != "" {
 		sections = append(sections, renderSidebarSection("Sử dụng", body, contentW))
@@ -88,10 +101,6 @@ func renderStateContent(snap host.UISnapshot, contentW int) string {
 
 	if body := renderCacheSidebar(snap, contentW); body != "" {
 		sections = append(sections, renderSidebarSection("Cache", body, contentW))
-	}
-
-	if body := renderContextSidebar(snap, contentW); body != "" {
-		sections = append(sections, renderSidebarSection("Ngữ cảnh", body, contentW))
 	}
 
 	return strings.Join(sections, "\n\n")
@@ -223,6 +232,9 @@ func snapshotHeadline(snap host.UISnapshot) string {
 		}
 		return "Đang chờ xử lý làm lại"
 	}
+	if snap.AdvanceMode == "review" && !snap.IsRunning && snap.Phase == "writing" {
+		return "Duyệt từng chương: chờ cho viết chương kế"
+	}
 	return ""
 }
 
@@ -248,6 +260,8 @@ func snapshotPhaseLabel(phase string) string {
 
 func snapshotRuntimeStateLabel(state string) string {
 	switch state {
+	case "starting":
+		return "Đang khởi động"
 	case "running":
 		return "Đang chạy"
 	case "pausing":
@@ -350,7 +364,9 @@ func renderUsageLine(name string, color lipgloss.TerminalColor, input, output in
 	if costStr := formatCostUSD(cost); costStr != "" {
 		right += " · " + costStr
 	}
-	return fitInlineLine(nameCell+lipgloss.NewStyle().Foreground(colorDim).Render(right), width)
+	// Khi tên vừa đúng chiếm hết cột cố định, padding không để lại khoảng trắng cuối; phân tách tường minh, tránh
+	// kiểu "gpt-5.6-sol5.3k" dính tên model vào lượng dùng.
+	return fitInlineLine(nameCell+" "+lipgloss.NewStyle().Foreground(colorDim).Render(right), width)
 }
 
 func modelDisplayName(model string) string {
@@ -427,11 +443,26 @@ func renderCacheSidebar(snap host.UISnapshot, width int) string {
 		b.WriteString(renderField("Cache ghi", "0 "+hint))
 	}
 
-	if len(snap.CachePerAgent) > 0 {
+	// Đứt chuỗi = tiền tố không ngắn đi mà trúng cache tụt mạnh (tụt hợp lệ như đổi chương/nén đã được miễn). Số lần nhiều thường
+	// chỉ ra server đuổi cache hoặc trạm trung chuyển xoay vòng upstream, chi tiết xem cảnh báo "cache chain break" trong tui.log.
+	if snap.TotalCacheBreaks > 0 {
+		v := lipgloss.NewStyle().Foreground(colorReview).Render(fmt.Sprintf("%d lần", snap.TotalCacheBreaks))
+		b.WriteString(renderField("Đứt chuỗi", v))
+	}
+
+	// Theo thiết kế Arbiter không tham gia prompt cache (phán quyết một lần cỡ KB, không có tiền tố ổn định để tái dùng),
+	// thường trực hiện "chưa bật" hay "0%" chỉ khiến người ta đi tra lỗi; panel lượng dùng vẫn ghi đủ sổ của nó.
+	var roles []host.AgentCacheStat
+	for _, a := range snap.CachePerAgent {
+		if a.Role != "arbiter" {
+			roles = append(roles, a)
+		}
+	}
+	if len(roles) > 0 {
 		b.WriteString(lipgloss.NewStyle().Foreground(colorDim).
 			Render(strings.Repeat("·", max(8, width-12))))
 		b.WriteString("\n")
-		for _, a := range snap.CachePerAgent {
+		for _, a := range roles {
 			b.WriteString(renderCacheAgentLine(a, width))
 			b.WriteString("\n")
 		}
@@ -459,7 +490,7 @@ func colorPercent(p float64) string {
 //	Đã bật       "WRITER        85%  · 323k / 394k"
 //	Không cache  hiển thị rõ "Chưa bật", không trộn 0/0 gây khó đọc
 func renderCacheAgentLine(a host.AgentCacheStat, width int) string {
-	// Tên role giữ hoàn toàn nhất quán với khu "Vai trò đang chạy"; Width lấy 12 để COORDINATOR dài nhất
+	// Tên role giữ hoàn toàn nhất quán với khu "Vai trò đang chạy"; Width lấy 12 để ARCHITECT dài nhất
 	// vẫn còn 1 cột khoảng trắng cuối làm phân cách, các role khác tự điền bên phải.
 	roleStyle := lipgloss.NewStyle().Foreground(eventAgentColor(a.Role)).Width(12)
 	role := roleStyle.Render(agentDisplayName(a.Role))
@@ -532,30 +563,6 @@ func formatTokensCompact(n int) string {
 		return fmt.Sprintf("%.1fk", float64(n)/1000)
 	}
 	return fmt.Sprintf("%d", n)
-}
-
-func renderContextSidebar(snap host.UISnapshot, width int) string {
-	if snap.ContextWindow <= 0 && snap.ContextStrategy == "" && snap.ContextScope == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString(renderContextUsageField("Ngữ cảnh chính", snap.ContextPercent, snap.ContextTokens, snap.ContextWindow))
-	if strategy := contextStrategyLabel(snap.ContextStrategy); strategy != "" {
-		b.WriteString(renderField("Chiến lược gần đây", truncate(strategy, max(8, width-12))))
-	}
-	if scope := contextScopeLabel(snap.ContextScope); scope != "" {
-		b.WriteString(renderField("Chế độ xem hiện tại", scope))
-	}
-	if snap.ContextSummaryCount > 0 {
-		b.WriteString(renderField("Tóm tắt", fmt.Sprintf("%d mục", snap.ContextSummaryCount)))
-	}
-	if snap.ContextActiveMessages > 0 {
-		b.WriteString(renderField("Số tin nhắn", fmt.Sprintf("%d", snap.ContextActiveMessages)))
-	}
-	if snap.ContextCompactedCount > 0 || snap.ContextKeptCount > 0 {
-		b.WriteString(renderField("Viết lại gần đây", fmt.Sprintf("%d → %d", snap.ContextCompactedCount, snap.ContextKeptCount)))
-	}
-	return b.String()
 }
 
 func contextScopeLabel(scope string) string {
@@ -636,8 +643,6 @@ func agentOrder(name string) int {
 	switch {
 	case strings.HasPrefix(name, "architect"):
 		return 0
-	case name == "coordinator":
-		return 1
 	case name == "editor":
 		return 2
 	case name == "writer":
@@ -704,8 +709,6 @@ func taskKindLabel(kind string) string {
 		return "Quy hoạch tập tiếp theo"
 	case "steer_apply":
 		return "Xử lý can thiệp"
-	case "coordinator_decision":
-		return "Điều phối tiến trình"
 	default:
 		return kind
 	}

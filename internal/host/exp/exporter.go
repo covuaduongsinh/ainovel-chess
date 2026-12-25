@@ -54,6 +54,13 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	if progress == nil || len(progress.CompletedChapters) == 0 {
 		return nil, fmt.Errorf("chua co chuong hoan thanh nao, khong co noi dung de xuat")
 	}
+	book, err := deps.Store.Book.Load()
+	if err != nil {
+		return nil, fmt.Errorf("tai thong tin tac pham that bai: %w", err)
+	}
+	if book == nil {
+		return nil, fmt.Errorf("khong co thong tin tac pham, khong the xuat")
+	}
 
 	completed := make(map[int]struct{}, len(progress.CompletedChapters))
 	maxCh := 0
@@ -109,14 +116,19 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 	// Base khong hau to: bo hau to nhan biet duoc khoi OutPath (moi dinh dang tu them ".ext").
 	base := stripRecognizedExt(opts.OutPath)
 	if base == "" {
-		name := strings.TrimSpace(progress.NovelName)
-		if name == "" {
-			name = filepath.Base(deps.Store.Dir())
-		}
-		base = filepath.Join(deps.Store.Dir(), sanitizeFileName(name))
+		base = filepath.Join(deps.Store.Dir(), sanitizeFileName(book.Title))
 	}
 
 	titleIdx := buildTitleIndex(outline)
+	for _, ch := range chapters {
+		summary, err := deps.Store.Summaries.LoadSummary(ch)
+		if err != nil {
+			return nil, fmt.Errorf("doc tom tat chuong %d that bai: %w", ch, err)
+		}
+		if summary != nil && strings.TrimSpace(summary.Title) != "" {
+			titleIdx[ch] = summary.Title
+		}
+	}
 	var locations map[int]chapterLocation
 	if len(volumes) > 0 {
 		locations = buildLocations(volumes)
@@ -137,11 +149,11 @@ func Run(ctx context.Context, deps Deps, opts Options) (*Result, error) {
 		var data []byte
 		switch format {
 		case FormatTXT:
-			data = []byte(renderTXT(progress.NovelName, chapters, titleIdx, locations, bodies))
+			data = []byte(renderTXT(book.Title, chapters, titleIdx, locations, bodies))
 		case FormatMD:
-			data = []byte(renderMD(progress.NovelName, chapters, titleIdx, locations, bodies))
+			data = []byte(renderMD(book.Title, chapters, titleIdx, locations, bodies))
 		case FormatEPUB:
-			buf, err := renderEPUB(progress.NovelName, chapters, titleIdx, locations, bodies)
+			buf, err := renderEPUB(*book, chapters, titleIdx, locations, bodies)
 			if err != nil {
 				return nil, fmt.Errorf("hien thi EPUB that bai: %w", err)
 			}

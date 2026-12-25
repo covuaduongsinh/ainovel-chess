@@ -1,4 +1,4 @@
-﻿package tools
+package tools
 
 import (
 	"context"
@@ -67,6 +67,34 @@ func TestReadChapterDraft(t *testing.T) {
 	}
 	if payload.Content == "" {
 		t.Fatal("expected draft content")
+	}
+}
+
+func TestReadChapterFinalDoesNotSubstituteDraft(t *testing.T) {
+	dir := t.TempDir()
+	st := store.NewStore(dir)
+	if err := st.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Drafts.SaveDraft(2, "chỉ có bản nháp, không phải bản cuối"); err != nil {
+		t.Fatal(err)
+	}
+
+	args, _ := json.Marshal(map[string]any{"chapter": 2, "source": "final"})
+	raw, err := NewReadChapterTool(st).Execute(context.Background(), args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Exists  bool   `json:"exists"`
+		Source  string `json:"source"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Exists || got.Source != "final" || got.Content != "" {
+		t.Fatalf("yêu cầu final không được âm thầm thay bằng draft: %+v", got)
 	}
 }
 
@@ -140,8 +168,11 @@ func TestDraftChapterWrite(t *testing.T) {
 	if err := store.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := store.Progress.Init("test", 10); err != nil {
+	if err := store.Progress.Init(10); err != nil {
 		t.Fatalf("InitProgress: %v", err)
+	}
+	if err := store.Progress.UpdatePhase(domain.PhaseWriting); err != nil {
+		t.Fatalf("UpdatePhase: %v", err)
 	}
 
 	tool := NewDraftChapterTool(store)
@@ -195,8 +226,11 @@ func TestDraftChapterAppend(t *testing.T) {
 	if err := store.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := store.Progress.Init("test", 10); err != nil {
+	if err := store.Progress.Init(10); err != nil {
 		t.Fatalf("InitProgress: %v", err)
+	}
+	if err := store.Progress.UpdatePhase(domain.PhaseWriting); err != nil {
+		t.Fatalf("UpdatePhase: %v", err)
 	}
 	if err := store.Drafts.SaveDraft(2, "Phan dau."); err != nil {
 		t.Fatalf("SaveDraft: %v", err)
@@ -258,8 +292,11 @@ func TestPlanChapterMarksInProgress(t *testing.T) {
 	if err := store.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := store.Progress.Init("test", 10); err != nil {
+	if err := store.Progress.Init(10); err != nil {
 		t.Fatalf("InitProgress: %v", err)
+	}
+	if err := store.Progress.UpdatePhase(domain.PhaseWriting); err != nil {
+		t.Fatalf("UpdatePhase: %v", err)
 	}
 
 	tool := NewPlanChapterTool(store)
@@ -292,7 +329,7 @@ func TestDraftChapterRejectsCompleted(t *testing.T) {
 	if err := s.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := s.Progress.Init("test", 10); err != nil {
+	if err := s.Progress.Init(10); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 	_ = s.Drafts.SaveDraft(1, "Noi dung chinh chuong mot")

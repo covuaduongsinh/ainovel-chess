@@ -182,7 +182,7 @@ func TestExtract_CheckConsistency(t *testing.T) {
 	mustContain(t, out, "chapter: 234")
 }
 
-// Du phong args rong: khi coordinator goi novel_context khong truyen tham so thi args la {},
+// Dự phòng args rỗng: khi architect gọi novel_context không truyền tham số thì args là {},
 // khong the im lang hoan toan, it nhat phai xuat header de nguoi dung nhan thay cuoc goi.
 func TestExtract_NovelContextEmptyArgs(t *testing.T) {
 	out := feedAll(t, "novel_context", `{}`)

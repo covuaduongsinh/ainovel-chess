@@ -36,18 +36,6 @@ func contextPercentColor(percent float64) lipgloss.AdaptiveColor {
 	}
 }
 
-func renderContextUsageField(label string, percent float64, tokens, window int) string {
-	if window <= 0 || tokens <= 0 {
-		return ""
-	}
-	percentColor := contextPercentColor(percent)
-	usage := lipgloss.NewStyle().Foreground(percentColor).Bold(true).
-		Render(fmt.Sprintf("%.0f%%", percent)) +
-		contextUsageMetaStyle.Render(" · ") +
-		contextUsageMetaStyle.Render(fmt.Sprintf("%s/%s", formatNumber(tokens), formatNumber(window)))
-	return fieldLabelStyle.Render(label) + usage + "\n"
-}
-
 // formatContextWindow định dạng số token thành ký hiệu cửa sổ ngắn gọn: "128K" / "200K" / "1M" / "2M".
 // Các giá trị như 1048576 (2^20) của Gemini theo nghĩa kỹ thuật là 1M sẽ hiển thị "1M" chứ không phải "1.0M".
 // n<=0 trả về chuỗi rỗng, caller tự quyết định có hiển thị không.
@@ -95,13 +83,18 @@ func formatNumber(n int) string {
 	return string(result)
 }
 
+// truncate cắt theo chiều rộng hiển thị (ký tự CJK tính 2 cột), quá rộng thì kết bằng "...".
+// Không được cắt theo số rune: dòng CJK thuần sẽ tràn gần gấp đôi chiều rộng cột, bị viewport ngoài cắt cứng sát mép,
+// cắt luôn cả dấu ba chấm, người dùng chỉ thấy "văn bản bị cắt sát mép, không xuống dòng".
 func truncate(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
+	if max <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= max {
 		return s
 	}
 	if max < 4 {
-		return string(runes[:max])
+		return truncateWidth(s, max)
 	}
-	return string(runes[:max-3]) + "..."
+	return truncateWidth(s, max-3) + "..."
 }

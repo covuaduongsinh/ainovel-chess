@@ -50,21 +50,34 @@ func projectConfigPath() string {
 	return filepath.Join(configDirName, "config.json")
 }
 
+// EffectiveConfigPath trả về file cấu hình mà các thay đổi từ TUI (/config, /model) cần ghi lại:
+// thư mục dự án có ./.ainovel/config.json thì ghi vào đó — cùng chiều với việc lớp dự án ghi đè toàn cục khi đọc,
+// bảo đảm "sửa đúng bản đang có hiệu lực" và có hiệu lực ngay; không thì ghi ~/.ainovel/config.json toàn cục.
+// Chỉ sửa cấu hình dự án đã tồn tại, không tự tạo mới (tạo lớp ghi đè dự án là việc người dùng chủ động đặt file).
+func EffectiveConfigPath() string {
+	rel := projectConfigPath()
+	if _, err := os.Stat(rel); err == nil {
+		if abs, err := filepath.Abs(rel); err == nil {
+			return abs
+		}
+		return rel
+	}
+	return DefaultConfigPath()
+}
+
 // LoadConfig tải và hợp nhất cấu hình theo thứ tự ưu tiên:
 //  1. ~/.ainovel/config.json (toàn cục)
 //  2. ./.ainovel/config.json (ghi đè cấp dự án)
-//  3. Đường dẫn do flagPath chỉ định (ưu tiên cao nhất)
-func LoadConfig(flagPath string) (Config, error) {
+func LoadConfig() (Config, error) {
 	var cfg Config
 
 	// 1. Cấu hình toàn cục. Đây là nền tảng ưu tiên thấp nhất, file lỗi hạ cấp thành cảnh báo chứ không chặn —
-	//    có thể bị ghi đè bởi cấp dự án / --config; lỗi cứng sẽ chặn người dùng "toàn cục lỗi + --config hợp lệ",
-	//    vi phạm ngữ nghĩa "tôi đã chỉ định rõ cái này" của --config.
+	//    có thể bị ghi đè bởi cấp dự án; lỗi cứng sẽ chặn người dùng "toàn cục lỗi + cấu hình dự án hợp lệ".
 	if p := DefaultConfigPath(); p != "" {
 		global, found, err := loadOptionalJSON(p)
 		switch {
 		case err != nil:
-			slog.Warn("Phân tích cấu hình toàn cục thất bại, đã bỏ qua (có thể bị ghi đè bởi cấp dự án/--config)", "module", "config", "path", p, "err", err)
+			slog.Warn("Phân tích cấu hình toàn cục thất bại, đã bỏ qua (có thể bị ghi đè bởi cấp dự án)", "module", "config", "path", p, "err", err)
 		case found:
 			cfg = global
 		}
@@ -78,15 +91,6 @@ func LoadConfig(flagPath string) (Config, error) {
 	}
 	if found {
 		cfg = mergeConfig(cfg, project)
-	}
-
-	// 3. Ghi đè CLI flag
-	if flagPath != "" {
-		override, err := loadJSONFile(flagPath)
-		if err != nil {
-			return cfg, fmt.Errorf("load config %s: %w", flagPath, err)
-		}
-		cfg = mergeConfig(cfg, override)
 	}
 
 	return cfg, nil
@@ -124,6 +128,12 @@ func loadJSONFile(path string) (Config, error) {
 	var cfg Config
 	if err := json.Unmarshal(cleaned, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	// Vai coordinator của bản cũ (kể cả preset Claude Code từng ghi ra) không còn tồn tại:
+	// bỏ qua để người dùng không phải sửa JSON bằng tay mới mở được sách.
+	if _, ok := cfg.Roles["coordinator"]; ok {
+		delete(cfg.Roles, "coordinator")
+		slog.Warn("Bỏ qua roles.coordinator: vai này không còn được dùng", "module", "config", "path", path)
 	}
 	return cfg, nil
 }
@@ -166,7 +176,7 @@ func mergeConfig(base, overlay Config) Config {
 				existing.BaseURL = v.BaseURL
 			}
 			if len(v.Models) > 0 {
-				existing.Models = append([]string(nil), v.Models...)
+				existing.Models = append([]ModelConfig(nil), v.Models...)
 			}
 			if len(v.ExtraBody) > 0 {
 				existing.ExtraBody = cloneMap(v.ExtraBody)
@@ -207,6 +217,10 @@ func mergeConfig(base, overlay Config) Config {
 	}
 	if overlay.Notify.Enabled != nil || overlay.Notify.Command != "" || len(overlay.Notify.Events) > 0 {
 		base.Notify = overlay.Notify
+	}
+	// Kiểm tra cập nhật là lựa chọn quyền riêng tư: một lớp cấu hình bất kỳ đã tắt tường minh thì lớp cao hơn không được ngầm bật lại.
+	if overlay.DisableUpdateCheck {
+		base.DisableUpdateCheck = true
 	}
 
 	// Vbee: ghép TỪNG TRƯỜNG (khác Budget/Notify thay cả khối). Lý do: đây là kho thông
@@ -276,6 +290,43 @@ func cloneMap(m map[string]any) map[string]any {
 		c[k] = v
 	}
 	return c
+}
+
+// CloneConfig sao chép sâu các map/slice trong cấu hình sẽ bị sửa lúc chạy, tránh cấu hình ứng viên làm bẩn cấu hình hiện tại.
+func CloneConfig(cfg Config) Config {
+	clone := cfg
+	clone.Providers = make(map[string]ProviderConfig, len(cfg.Providers))
+	for name, pc := range cfg.Providers {
+		pc.Models = append([]ModelConfig(nil), pc.Models...)
+		pc.Extra = cloneMap(pc.Extra)
+		pc.ExtraBody = cloneMap(pc.ExtraBody)
+		clone.Providers[name] = pc
+	}
+	clone.Roles = make(map[string]RoleConfig, len(cfg.Roles))
+	for role, rc := range cfg.Roles {
+		rc.Fallbacks = append([]ModelRef(nil), rc.Fallbacks...)
+		clone.Roles[role] = rc
+	}
+	clone.Notify.Events = append([]string(nil), cfg.Notify.Events...)
+	return clone
+}
+
+// SaveProviderConfig cập nhật kiểu vá thông tin xác thực và thư viện mô hình của một provider trong lớp cấu hình đích.
+// Chỉ đụng đoạn providers, tuyệt đối không chạm lựa chọn provider/model cấp cao nhất — "đang dùng cái nào" thuộc về /model.
+// Đích chưa tồn tại thì tạo cấu hình tối thiểu; đích hỏng thì từ chối ghi đè.
+func SaveProviderConfig(path string, provider string, pc ProviderConfig) error {
+	target, found, err := loadOptionalJSON(path)
+	if err != nil {
+		return err
+	}
+	if !found {
+		target = Config{}
+	}
+	if target.Providers == nil {
+		target.Providers = make(map[string]ProviderConfig)
+	}
+	target.Providers[provider] = pc
+	return SaveConfig(path, target)
 }
 
 // stripJSONComments xóa chú thích dòng // trong JSON, theo dõi trạng thái dấu nháy để tránh xóa nhầm nội dung chuỗi.
@@ -360,5 +411,33 @@ func SaveConfig(path string, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		_ = tmp.Close()
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }

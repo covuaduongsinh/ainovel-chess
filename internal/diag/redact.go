@@ -17,7 +17,7 @@ import (
 // lớp projection chặt hơn store.compactMessage — cái sau nén theo thể tích (>4KB), còn đây không quan tâm thể tích,
 // bất kỳ văn bản nào cũng không được lọt ra.
 type SkelEvent struct {
-	Agent    string     // phiên nguồn: coordinator / writer-ch07 ...
+	Agent    string     // phiên nguồn: writer-ch07 / architect-arc02 ...
 	Role     string     // assistant / tool / user
 	Tools    []SkelTool // các lời gọi tool trong tin nhắn này
 	ErrClass string     // role=tool và is_error: dòng đầu của lỗi (chuỗi lỗi framework, không chứa nội dung)

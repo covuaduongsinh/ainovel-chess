@@ -1,6 +1,9 @@
 package domain
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // Phase biểu thị giai đoạn sáng tác tiểu thuyết.
 type Phase string
@@ -35,9 +38,10 @@ const (
 
 // Progress theo dõi tiến độ, lưu bền vào meta/progress.json.
 type Progress struct {
-	NovelName         string      `json:"novel_name"`
-	Phase             Phase       `json:"phase"`
-	CurrentChapter    int         `json:"current_chapter"`
+	Phase          Phase `json:"phase"`
+	CurrentChapter int   `json:"current_chapter"`
+	// TotalChapters ở chế độ không phân lớp là số chương trong dàn ý chi tiết; ở chế độ phân lớp chỉ là giá trị sức chứa nội bộ
+	// (gồm ước lượng khung xương), dùng cho chiến lược ngữ cảnh, không biểu thị tổng số chương cố định của sách.
 	TotalChapters     int         `json:"total_chapters"`
 	CompletedChapters []int       `json:"completed_chapters"`
 	TotalWordCount    int         `json:"total_word_count"`
@@ -59,6 +63,10 @@ type Progress struct {
 	// writing → vòng lặp chết viết tiếp vượt biên); viết xuôi không đặt cờ này, phán định hoàn tất giữ ngữ
 	// nghĩa bảo thủ về thu tuyến.
 	ReopenedFromComplete bool `json:"reopened_from_complete,omitempty"`
+	// ReopenCount ghi số lần tích luỹ sách này được mở lại từ trạng thái hoàn tất (sự thật kiểm toán của /reopen). Nó đồng thời bảo đảm
+	// lần hoàn tất lại sau khi mở lại có nội dung progress.json khác lần trước: checkpoint khử trùng lặp bất biến theo cùng digest,
+	// hoàn tất lại giống từng byte sẽ không sinh checkpoint mới, khiến StopGuard tưởng complete_book thành công là chạy không và leo thang chấm dứt.
+	ReopenCount int `json:"reopen_count,omitempty"`
 }
 
 // IsResumable xét có thể khôi phục từ điểm dừng hay không.
@@ -80,29 +88,6 @@ func (p *Progress) LatestCompleted() int {
 		}
 	}
 	return max
-}
-
-// ExtractNovelNameFromPremise trích tên truyện từ dòng đầu premise `# Tên truyện` (có thể bọc «»).
-// Mô hình đôi khi chép lại nguyên placeholder trong prompt thay vì sinh tên thật, các giá trị này coi như
-// chưa trích được và trả về rỗng, để tầng trên xử lý dự phòng (UI hiển thị "Chưa đặt tên truyện"),
-// tránh giao diện hiển thị thẳng hai chữ "Tên truyện".
-func ExtractNovelNameFromPremise(premise string) string {
-	for raw := range strings.SplitSeq(strings.ReplaceAll(premise, "\r\n", "\n"), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		if !strings.HasPrefix(line, "# ") {
-			return ""
-		}
-		name := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "# ")), "«»\"")
-		switch name {
-		case "Tên truyện", "Tên truyện thật", "Tên ví dụ":
-			return "" // placeholder trong prompt, không phải tên truyện thật
-		}
-		return name
-	}
-	return ""
 }
 
 // ContextProfile chiến lược nạp ngữ cảnh, tự thích ứng theo tổng số chương.
@@ -130,7 +115,6 @@ type MemoryPolicy struct {
 	ChapterPlanEnabled  bool   `json:"chapter_plan_enabled,omitempty"`
 	RelatedLookup       bool   `json:"related_chapter_lookup,omitempty"`
 	CurrentOutlineBound bool   `json:"current_outline_bound,omitempty"`
-	TotalChapters       int    `json:"total_chapters,omitempty"`
 	HandoffPreferred    bool   `json:"handoff_preferred,omitempty"`
 	ReadOnlyThreshold   int    `json:"read_only_threshold,omitempty"`
 }
@@ -167,7 +151,6 @@ func NewChapterMemoryPolicy(progress *Progress, profile ContextProfile, currentO
 		policy.SummaryStrategy = "tóm tắt chương gần nhất"
 	}
 	if progress != nil {
-		policy.TotalChapters = progress.TotalChapters
 		if progress.TotalChapters > 30 {
 			policy.RelatedLookup = true
 		}
@@ -206,17 +189,87 @@ func NewArchitectMemoryPolicy() MemoryPolicy {
 
 // RunMeta thông tin meta của lần chạy, lưu bền vào meta/run.json.
 type RunMeta struct {
-	StartedAt    string       `json:"started_at"`
-	Provider     string       `json:"provider,omitempty"`
-	Style        string       `json:"style"`
-	Model        string       `json:"model"`
-	PlanningTier PlanningTier `json:"planning_tier,omitempty"`
-	SteerHistory []SteerEntry `json:"steer_history,omitempty"`
-	PendingSteer string       `json:"pending_steer,omitempty"` // lệnh Steer chưa hoàn thành, tiêm lại khi khôi phục sau gián đoạn
+	StartedAt            string             `json:"started_at"`
+	Provider             string             `json:"provider,omitempty"`
+	Style                string             `json:"style"`
+	Model                string             `json:"model"`
+	PlanningTier         PlanningTier       `json:"planning_tier,omitempty"`
+	StartPrompt          string             `json:"start_prompt,omitempty"`           // yêu cầu sáng tác gốc của người dùng (sự thật đầu vào, ghi đĩa trước phán định khởi động; phán định thất bại thì dựa vào đó mà phán định bù)
+	PlanStart            *PlanStartRecord   `json:"plan_start,omitempty"`             // sự thật phán định khởi động, căn cứ duy nhất để khôi phục khi sập trong giai đoạn hoạch định
+	PendingSteer         string             `json:"pending_steer,omitempty"`          // lệnh Steer chưa hoàn thành, tiêm lại khi khôi phục sau gián đoạn
+	AdvanceMode          ChapterAdvanceMode `json:"advance_mode"`                     // chế độ đẩy chương: auto / review
+	AdvancePermitChapter int                `json:"advance_permit_chapter,omitempty"` // chương viết xuôi được cấp phép một lần trong chế độ review
+	AdvanceHold          *AdvanceHold       `json:"advance_hold,omitempty"`           // ý định tạm dừng một lần do can thiệp hiện tại ký
 }
 
-// SteerEntry bản ghi can thiệp của người dùng.
-type SteerEntry struct {
-	Input     string `json:"input"`
-	Timestamp string `json:"timestamp"`
+// ChapterAdvanceMode quyết định chương mới có cần cấp phép từng chương không.
+type ChapterAdvanceMode string
+
+const (
+	ChapterAdvanceAuto   ChapterAdvanceMode = "auto"
+	ChapterAdvanceReview ChapterAdvanceMode = "review"
+)
+
+// Valid cho biết chế độ đẩy chương có được phiên bản hiện tại hỗ trợ không.
+func (m ChapterAdvanceMode) Valid() bool {
+	return m == ChapterAdvanceAuto || m == ChapterAdvanceReview
+}
+
+// UnsupportedAdvanceModeError biểu thị chế độ điều khiển của sách không được binary hiện tại hỗ trợ.
+// Caller phải ngừng dựng Host có quyền ghi và nhắc người dùng dùng phiên bản khớp; cấm đoán mò hạ cấp.
+type UnsupportedAdvanceModeError struct {
+	Mode ChapterAdvanceMode
+}
+
+func (e *UnsupportedAdvanceModeError) Error() string {
+	return fmt.Sprintf("chế độ đẩy chương %q không được hỗ trợ, hãy dùng phiên bản ainovel mới hơn đã tạo dự án này", e.Mode)
+}
+
+// AdvanceHoldAfter là điều kiện kích hoạt xác định của lệnh tạm dừng một lần.
+type AdvanceHoldAfter string
+
+const (
+	AdvanceHoldAtBoundary           AdvanceHoldAfter = "boundary"
+	AdvanceHoldAfterRewritesDrained AdvanceHoldAfter = "rewrites_drained"
+	AdvanceHoldAtChapter            AdvanceHoldAfter = "chapter"
+)
+
+// Valid cho biết điều kiện tạm dừng có được phiên bản hiện tại hỗ trợ không.
+func (a AdvanceHoldAfter) Valid() bool {
+	return a == AdvanceHoldAtBoundary || a == AdvanceHoldAfterRewritesDrained || a == AdvanceHoldAtChapter
+}
+
+// AdvanceHold là ý định tạm dừng một lần do can thiệp hiện tại ký, được tiêu thụ ở ranh giới Host.
+type AdvanceHold struct {
+	After         AdvanceHoldAfter `json:"after"`
+	TargetChapter int              `json:"target_chapter,omitempty"`
+	Reason        string           `json:"reason"`
+}
+
+// Validate kiểm tra ràng buộc cấu trúc của chính ý định tạm dừng một lần.
+func (h AdvanceHold) Validate() error {
+	if !h.After.Valid() {
+		return fmt.Errorf("điều kiện tạm dừng một lần %q không được hỗ trợ", h.After)
+	}
+	if h.After == AdvanceHoldAtChapter {
+		if h.TargetChapter <= 0 {
+			return fmt.Errorf("chương đích phải lớn hơn 0")
+		}
+	} else if h.TargetChapter != 0 {
+		return fmt.Errorf("điều kiện tạm dừng %q không được đặt chương đích", h.After)
+	}
+	if strings.TrimSpace(h.Reason) == "" {
+		return fmt.Errorf("lý do tạm dừng một lần không được để trống")
+	}
+	return nil
+}
+
+// PlanStartRecord là sự thật lưu bền của phán định khởi động (phán định ghi sự thật trước, rồi mới khởi chạy; khôi phục không phán định lại).
+// Sau khi save_foundation đầu tiên ghi scale, việc khôi phục giai đoạn hoạch định chuyển sang suy từ PlanningTier,
+// bản ghi này chỉ phủ khoảng "từ khi phán định xong đến lần ghi đĩa đầu tiên". DecisionID liên kết kiểm toán decisions.jsonl.
+type PlanStartRecord struct {
+	RawPrompt   string `json:"raw_prompt"`
+	Planner     string `json:"planner"`
+	PlannerTask string `json:"planner_task"`
+	DecisionID  string `json:"decision_id,omitempty"`
 }

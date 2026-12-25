@@ -1,75 +1,79 @@
 package host
 
 import (
-	"strings"
 	"time"
-
-	"github.com/voocel/ainovel-cli/internal/domain"
 )
 
 // Event là sự kiện có cấu trúc mà TUI tiêu thụ.
 //
-// Với hai loại sự kiện gọi TOOL / DISPATCH, cùng một lần gọi dùng chung một ID cho phần bắt đầu và kết thúc:
+// Với các sự kiện gọi MODEL / TOOL / DISPATCH / DECISION, bắt đầu và kết thúc của cùng một lần gọi dùng chung một ID:
 // Khi bắt đầu, phát sự kiện với FinishedAt bằng zero (TUI hiển thị kiểu "đang tiến hành");
 // Khi kết thúc, phát thêm một sự kiện cùng ID với FinishedAt + Duration (+ Failed),
 // TUI định vị theo ID để cập nhật tại chỗ dòng gốc, tránh hiển thị thừa "bắt đầu một dòng, hoàn thành lại một dòng".
 //
 // Các sự kiện không thuộc loại gọi như SYSTEM / ERROR / CONTEXT có ID rỗng, mỗi sự kiện được thêm độc lập.
+// ANSWER giữ câu trả lời đầy đủ dành cho người dùng, do TUI ngắt dòng khi hiển thị, không bị cắt như sự kiện trạng thái.
 type Event struct {
 	ID         string    // Dùng chung cho phần bắt đầu/kết thúc của cùng một lần gọi; sự kiện không gọi thì rỗng
 	Time       time.Time // Thời điểm phát lần đầu (thời điểm bắt đầu)
 	FinishedAt time.Time // Zero = đang tiến hành; khác zero = đã hoàn thành
 	Failed     bool      // Đã hoàn thành nhưng thất bại (chỉ có nghĩa ở trạng thái hoàn thành)
-	Category   string    // DISPATCH / TOOL / SYSTEM / REVIEW / CHECK / ERROR / CONTEXT
+	Category   string    // DISPATCH / MODEL / TOOL / DECISION / ANSWER / SYSTEM / REVIEW / CHECK / ERROR / CONTEXT
 	Agent      string    // Agent phát sự kiện
 	Summary    string
 	Detail     string        // Nội dung đầy đủ, ghi log không cắt để tiện tra cứu; rỗng thì dùng Summary. UI chỉ đọc Summary
 	Kind       string        // Phân loại lỗi (như stream_idle), xuất cùng log để lọc/cảnh báo; rỗng thì không xuất
 	Level      string        // info / warn / error / success
-	Depth      int           // 0 = tầng coordinator, 1 = tầng sub-agent
+	Depth      int           // 0 = tầng Engine, 1 = tầng Worker
 	Duration   time.Duration // Thời gian thực thi khi hoàn thành
+	RetryAt    time.Time     // Sự kiện thử lại: thời hạn của lần thử kế tiếp; UI dựa vào đó đếm ngược từng giây, tới giờ thì xóa (request đã lên đường)
 }
 
 // Running trả về sự kiện có đang tiến hành không.
-// Chỉ sự kiện loại gọi (TOOL / DISPATCH có ID) mới có thể đang tiến hành; các loại khác luôn trả về false.
+// Chỉ sự kiện kiểu gọi (MODEL / TOOL / DISPATCH / DECISION có ID) mới có thể đang tiến hành; các loại khác luôn trả về false.
 func (e Event) Running() bool {
-	return e.ID != "" && e.FinishedAt.IsZero()
+	return e.hasLifecycle() && e.FinishedAt.IsZero()
+}
+
+func (e Event) hasLifecycle() bool {
+	if e.ID == "" {
+		return false
+	}
+	switch e.Category {
+	case "MODEL", "TOOL", "DISPATCH", "DECISION":
+		return true
+	default:
+		return false
+	}
 }
 
 // UISnapshot là ảnh chụp trạng thái tổng hợp cần cho TUI để hiển thị.
 type UISnapshot struct {
-	Provider           string
-	NovelName          string
-	ModelName          string
-	ModelContextWindow int // Cửa sổ ngữ cảnh của mô hình mặc định hiện tại (cập nhật thời gian thực khi /model thay đổi)
-	ThinkingLevel      string
-	Style              string
-	RuntimeState       string // idle / running / pausing / paused / completed
-	StatusLabel        string
-	Phase              string
-	Flow               string
-	CurrentChapter     int
-	TotalChapters      int
-	CompletedCount     int
-	TotalWordCount     int
-	InProgressChapter  int
-	PendingRewrites    []int
-	RewriteReason      string
-	PendingSteer       string
-	RecoveryLabel      string
-	IsRunning          bool
-	Agents             []AgentSnapshot
-
-	// Ngữ cảnh
-	ContextTokens         int
-	ContextWindow         int
-	ContextPercent        float64
-	ContextScope          string
-	ContextStrategy       string
-	ContextActiveMessages int
-	ContextSummaryCount   int
-	ContextCompactedCount int
-	ContextKeptCount      int
+	Provider             string
+	BookTitle            string
+	ModelName            string
+	ModelContextWindow   int // Cửa sổ ngữ cảnh của mô hình mặc định hiện tại (phân giải động theo /model)
+	ThinkingLevel        string
+	Style                string
+	RuntimeState         string // idle / running / pausing / paused / completed
+	StatusLabel          string
+	Phase                string
+	Flow                 string
+	CurrentChapter       int
+	TotalChapters        int
+	CompletedCount       int
+	TotalWordCount       int
+	InProgressChapter    int
+	PendingRewrites      []int
+	RewriteReason        string
+	PendingSteer         string
+	AdvanceMode          string
+	AdvancePermitChapter int
+	HasAdvanceHold       bool
+	AdvanceHoldReason    string
+	RecoveryLabel        string
+	IsRunning            bool
+	Agents               []AgentSnapshot
 
 	// Lượng dùng tích lũy (toàn phiên, bao gồm tất cả agent và lần chuyển mô hình)
 	TotalInputTokens      int
@@ -85,6 +89,7 @@ type UISnapshot struct {
 	OverallRecentCacheRead int  // Tổng cacheRead của N lần gần nhất trong cửa sổ trượt
 	OverallRecentInput     int  // Tổng input của N lần gần nhất trong cửa sổ trượt
 	OverallRecentSamples   int  // Số mẫu trong cửa sổ trượt (≤ recentSampleCap)
+	TotalCacheBreaks       int  // Số lần đứt chuỗi cache phát hiện live (tiền tố không ngắn đi mà lượng trúng tụt mạnh), chi tiết xem noteCacheBreak trong usage.go
 
 	// MissingAssistantUsage > 0 thường có nghĩa là upstream streaming không gửi
 	// final usage chunk theo giao thức OpenAI stream_options.include_usage (thường gặp ở proxy tự dựng),
@@ -97,10 +102,11 @@ type UISnapshot struct {
 	CachePerModel []AgentCacheStat
 
 	// Thiết định cơ bản
+	Synopsis         string
 	Premise          string
 	Outline          []OutlineSnapshot
 	Characters       []string
-	SupportingCount  int      // Tổng số nhân vật phụ trong danh sách vai phụ
+	SupportingCount  int      // Tổng số nhân vật phụ trong các bản ghi chương
 	RecentSupporting []string // Nhân vật phụ hoạt động gần đây (tối đa 5, sắp xếp giảm dần theo LastSeenChapter)
 	Layered          bool
 	CurrentVolumeArc string
@@ -177,34 +183,14 @@ type CoCreateMessage struct {
 	Content string `json:"content"`
 }
 
-// CoCreateReply là phản hồi LLM của hội thoại đồng sáng tác. Raw giữ nguyên bốn đoạn đầy đủ của mô hình,
-// dùng để ghi lại history cho vòng tiếp theo mô hình thấy được [DRAFT] của vòng trước, từ đó thực sự
-// tích lũy cập nhật trên bản nháp đã có (chỉ dùng Message không có [DRAFT] sẽ khiến mô hình mỗi vòng
-// tóm lại từ đầu dựa trên hội thoại).
-// Suggestions là "những gì người dùng có thể muốn nói tiếp theo" do AI chủ động đưa ra, người dùng bí
-// ý có thể nhấn phím số để điền vào ô nhập liệu.
+// CoCreateReply là phản hồi LLM của hội thoại đồng sáng tác. Raw giữ nguyên văn đủ bốn đoạn của mô hình,
+// dùng để ghi lại vào history cho mô hình vòng sau thấy được <draft> của chính mình ở vòng trước, nhờ đó thật sự
+// tích lũy cập nhật trên bản nháp đã có (chỉ Message không chứa <draft> sẽ khiến mô hình mỗi vòng lại quy nạp từ hội thoại).
+// Suggestions là các "câu bạn có thể muốn nói tiếp theo" do AI chủ động đưa ra, khi bí ý người dùng nhấn phím số để điền vào ô nhập.
 type CoCreateReply struct {
 	Message     string
 	Prompt      string
 	Ready       bool
 	Suggestions []string
 	Raw         string
-}
-
-// ReplayDeltaText trích xuất văn bản luồng có thể phát lại từ mục hàng đợi runtime.
-func ReplayDeltaText(item domain.RuntimeQueueItem) string {
-	if payload, ok := item.Payload.(map[string]any); ok {
-		if text, ok := payload["delta"].(string); ok {
-			return text
-		}
-	}
-	return ""
-}
-
-// BuildStartPrompt gói yêu cầu của người dùng thành prompt khởi động cho Coordinator.
-func BuildStartPrompt(prompt string) string {
-	prompt = strings.TrimSpace(prompt)
-	return "Hãy bắt đầu sáng tác một tiểu thuyết dựa theo yêu cầu sáng tác dưới đây. Sau khi vào giai đoạn hoạch định, dòng đầu tiên của Premise bắt buộc xuất `# Tên sách`. Số lượng chương do bạn tự quyết định theo nhu cầu câu chuyện; nếu thể loại và xung đột tự nhiên phù hợp dạng dài kỳ, hãy ưu tiên lên kế hoạch theo cấu trúc phân tầng thay vì nén thành dạng tóm lược ngắn.\n\n[Yêu cầu sáng tác]\n" +
-		prompt +
-		"\n\nNếu một số chi tiết chưa rõ ràng, hãy tự bổ sung trong phạm vi không trái với định hướng của người dùng."
 }

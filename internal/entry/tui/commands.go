@@ -1,10 +1,13 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/voocel/ainovel-cli/internal/domain"
+	"github.com/voocel/ainovel-cli/internal/entry/startup"
 	"github.com/voocel/ainovel-cli/internal/host"
 )
 
@@ -67,7 +70,7 @@ func commandRegistryInstance() commandRegistry {
 			Name:        "model",
 			Group:       "system",
 			Usage:       "/model [role|auto [chuan|tietkiem]]",
-			Description: "Chuyển model theo vai; 'auto' áp preset Claude (chuan=Chuẩn, tietkiem=Tiết kiệm)",
+			Description: "Đổi model và cường độ suy luận theo vai; 'auto' áp preset Claude (chuan=Chuẩn, tietkiem=Tiết kiệm)",
 			AutoExecute: true,
 			Run: func(m Model, args []string) (tea.Model, tea.Cmd) {
 				if len(args) > 0 && strings.EqualFold(args[0], "auto") {
@@ -94,6 +97,23 @@ func commandRegistryInstance() commandRegistry {
 			},
 		},
 		{
+			Name:        "config",
+			Group:       "system",
+			Usage:       "/config",
+			Description: "Thêm hoặc sửa Provider, model và cửa sổ ngữ cảnh",
+			AutoExecute: true,
+			Run: func(m Model, args []string) (tea.Model, tea.Cmd) {
+				if len(args) != 0 {
+					m.applyEvent(host.Event{Time: time.Now(), Category: "ERROR", Summary: "Cách dùng: /config", Level: "error"})
+					m.refreshEventViewport()
+					return m, nil
+				}
+				m.modelConfig = newModelConfigState(m.runtime)
+				m.textarea.Blur()
+				return m, nil
+			},
+		},
+		{
 			Name:        "diag",
 			Group:       "analysis",
 			Usage:       "/diag",
@@ -107,10 +127,76 @@ func commandRegistryInstance() commandRegistry {
 			},
 		},
 		{
+			Name:        "review",
+			Group:       "writing",
+			Usage:       "/review on|off",
+			Description: "Bật/tắt chế độ duyệt từng chương",
+			Run: func(m Model, args []string) (tea.Model, tea.Cmd) {
+				if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
+					m.applyEvent(host.Event{Time: time.Now(), Category: "ERROR", Summary: "Cách dùng: /review on|off", Level: "error"})
+					m.refreshEventViewport()
+					return m, nil
+				}
+				mode := domain.ChapterAdvanceReview
+				if args[0] == "off" {
+					mode = domain.ChapterAdvanceAuto
+				}
+				if err := m.runtime.SetAdvanceMode(mode); err != nil {
+					m.applyEvent(host.Event{Time: time.Now(), Category: "ERROR", Summary: "Chuyển chế độ tiến chương thất bại: " + err.Error(), Level: "error"})
+					m.refreshEventViewport()
+					return m, nil
+				}
+				return m, fetchSnapshot(m.runtime)
+			},
+		},
+		{
+			Name:        "next",
+			Group:       "writing",
+			Usage:       "/next",
+			Description: "Duyệt xong thì cho viết một chương mới",
+			AutoExecute: true,
+			NeedsIdle:   true,
+			Run: func(m Model, args []string) (tea.Model, tea.Cmd) {
+				if len(args) != 0 {
+					m.applyEvent(host.Event{Time: time.Now(), Category: "ERROR", Summary: "Cách dùng: /next", Level: "error"})
+					m.refreshEventViewport()
+					return m, nil
+				}
+				if err := m.runtime.AdvanceOneChapter(); err != nil {
+					m.applyEvent(host.Event{Time: time.Now(), Category: "ERROR", Summary: "Cho viết chương kế thất bại: " + err.Error(), Level: "error"})
+					m.refreshEventViewport()
+					return m, nil
+				}
+				return m, tea.Batch(fetchSnapshot(m.runtime), listenDone(m.runtime), m.textarea.Focus())
+			},
+		},
+		{
+			Name:        "start",
+			Group:       "writing",
+			Usage:       "/start <path>",
+			Description: "Tạo sách mới từ tệp thiết lập hoặc đại cương",
+			Run: func(m Model, args []string) (tea.Model, tea.Cmd) {
+				if m.mode != modeNew {
+					m.applyEvent(host.Event{
+						Time: time.Now(), Category: "ERROR", Summary: "/start chỉ dùng được ở trang chào để tạo sách mới", Level: "error",
+					})
+					m.refreshEventViewport()
+					return m, nil
+				}
+				prompt, err := prepareFileStart(args)
+				if err != nil {
+					m.err = err
+					return m, nil
+				}
+				cmd := m.enterStarting(prompt)
+				return m, tea.Batch(startRuntime(m.runtime, prompt), cmd)
+			},
+		},
+		{
 			Name:        "import",
 			Group:       "writing",
-			Usage:       "/import <path> [from=N]",
-			Description: "Suy ngược tiểu thuyết ngoại để tiếp tục viết",
+			Usage:       "/import <path> [--yes] [--story=open|closed] [--continue] [--guide=<hướng dẫn cắt>]",
+			Description: "Nhập ngữ nghĩa tiểu thuyết ngoài (không tham số thì khôi phục lần nhập dở dang; --guide chỉnh cách cắt bằng ngôn ngữ tự nhiên)",
 			NeedsIdle:   true,
 			Run: func(m Model, args []string) (tea.Model, tea.Cmd) {
 				m.importSeq++
@@ -123,8 +209,26 @@ func commandRegistryInstance() commandRegistry {
 					return m, nil
 				}
 				m.importer = state
+				m.importHint = "" // đã vào quy trình nhập, gợi ý khôi phục ở trang chào đã xong nhiệm vụ
 				m.textarea.Blur()
 				return m, listenCmd
+			},
+		},
+		{
+			Name:        "reopen",
+			Group:       "writing",
+			Usage:       "/reopen [hướng viết tiếp]",
+			Description: "Mở lại sách đã hoàn thành để viết tiếp (hướng đi được phân xử đưa vào trước rồi tự chạy tiếp)",
+			NeedsIdle:   true,
+			Run: func(m Model, args []string) (tea.Model, tea.Cmd) {
+				if err := m.runtime.Reopen(strings.Join(args, " ")); err != nil {
+					m.applyEvent(host.Event{
+						Time: time.Now(), Category: "ERROR", Summary: "Mở lại thất bại: " + err.Error(), Level: "error",
+					})
+					m.refreshEventViewport()
+					return m, nil
+				}
+				return m, tea.Batch(m.textarea.Focus(), resumeBook(m.runtime))
 			},
 		},
 		{
@@ -195,6 +299,29 @@ func commandRegistryInstance() commandRegistry {
 				m.simulator = state
 				m.textarea.Blur()
 				return m, listenCmd
+			},
+		},
+		{
+			Name:        "sync",
+			Group:       "writing",
+			Usage:       "/sync [--check]",
+			Description: "Kiểm tra hoặc tiếp nhận các chương đã hoàn thành bị sửa tay",
+			AutoExecute: true,
+			NeedsIdle:   true,
+			Run: func(m Model, args []string) (tea.Model, tea.Cmd) {
+				cmd, checkOnly, err := startRevisionSync(m.runtime, args)
+				if err != nil {
+					m.applyEvent(host.Event{Time: time.Now(), Category: "ERROR", Summary: "Khởi động đồng bộ chương thất bại: " + err.Error(), Level: "error"})
+					m.refreshEventViewport()
+					return m, nil
+				}
+				summary := "Đang phân tích và tiếp nhận bản sửa chương..."
+				if checkOnly {
+					summary = "Đang kiểm tra chỉnh sửa chương từ bên ngoài..."
+				}
+				m.applyEvent(host.Event{Time: time.Now(), Category: "SYSTEM", Summary: summary, Level: "info"})
+				m.refreshEventViewport()
+				return m, cmd
 			},
 		},
 		{
@@ -292,6 +419,22 @@ func commandSpecs() []slashCommandSpec {
 	return commandRegistryInstance().Visible()
 }
 
+func prepareFileStart(args []string) (string, error) {
+	path := strings.TrimSpace(strings.Join(args, " "))
+	if len(path) >= 2 && ((path[0] == '"' && path[len(path)-1] == '"') ||
+		(path[0] == '\'' && path[len(path)-1] == '\'')) {
+		path = path[1 : len(path)-1]
+	}
+	if path == "" {
+		return "", fmt.Errorf("Cách dùng: /start <đường dẫn tệp thiết lập hoặc đại cương>")
+	}
+	prompt, err := startup.LoadPromptFile(path)
+	if err != nil {
+		return "", err
+	}
+	return startup.PrepareQuick(prompt)
+}
+
 func (m Model) handleSlashCommand(cmd slashCommand) (tea.Model, tea.Cmd) {
 	spec, ok := commandRegistryInstance().Find(cmd.name)
 	if !ok {
@@ -301,9 +444,9 @@ func (m Model) handleSlashCommand(cmd slashCommand) (tea.Model, tea.Cmd) {
 		m.refreshEventViewport()
 		return m, nil
 	}
-	if spec.NeedsIdle && m.snapshot.IsRunning {
+	if unavailable := m.commandUnavailable(spec.NeedsIdle); unavailable != "" {
 		m.applyEvent(host.Event{
-			Time: time.Now(), Category: "ERROR", Summary: "Lệnh chỉ có thể thực thi khi trạng thái rảnh: /" + spec.Name, Level: "error",
+			Time: time.Now(), Category: "ERROR", Summary: "Lệnh tạm không dùng được: /" + spec.Name + "; " + unavailable, Level: "error",
 		})
 		m.refreshEventViewport()
 		return m, nil

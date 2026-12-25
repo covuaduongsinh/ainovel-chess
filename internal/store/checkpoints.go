@@ -20,9 +20,10 @@ const checkpointsFile = "meta/checkpoints.jsonl"
 // Bất biến: cache là bản sao của checkpoints.jsonl, được duy trì đơn điểm bởi Append/Reset.
 // Đồng thời: cache được bảo vệ bởi io.mu, ghi dùng Lock, đọc dùng RLock.
 type CheckpointStore struct {
-	io     *IO
-	seqGen atomic.Int64
-	cache  []domain.Checkpoint
+	io      *IO
+	seqGen  atomic.Int64
+	cache   []domain.Checkpoint
+	loadErr error
 }
 
 // NewCheckpointStore tạo lưu trữ checkpoint, tải một lần tất cả checkpoint hiện có từ đĩa vào cache.
@@ -37,7 +38,7 @@ func (cs *CheckpointStore) loadFromDisk() {
 	cs.io.mu.Lock()
 	defer cs.io.mu.Unlock()
 
-	cs.cache = readCheckpointsFile(cs.io.path(checkpointsFile))
+	cs.cache, cs.loadErr = readCheckpointsFile(cs.io.path(checkpointsFile))
 	var maxSeq int64
 	for _, cp := range cs.cache {
 		if cp.Seq > maxSeq {
@@ -52,6 +53,9 @@ func (cs *CheckpointStore) loadFromDisk() {
 func (cs *CheckpointStore) Append(scope domain.Scope, step, artifact, digest string) (*domain.Checkpoint, error) {
 	cs.io.mu.Lock()
 	defer cs.io.mu.Unlock()
+	if cs.loadErr != nil {
+		return nil, fmt.Errorf("khởi tạo checkpoint store thất bại: %w", cs.loadErr)
+	}
 
 	if digest != "" {
 		for i := len(cs.cache) - 1; i >= 0; i-- {
@@ -98,6 +102,26 @@ func (cs *CheckpointStore) AppendArtifact(scope domain.Scope, step, artifact str
 	}
 	sum := sha256.Sum256(data)
 	return cs.Append(scope, step, artifact, "sha256:"+hex.EncodeToString(sum[:]))
+}
+
+// AppendArtifacts sinh dấu vân tay tổ hợp cho nhiều tạo phẩm chính thức của cùng một bước.
+// Artifact giữ đường dẫn tạo phẩm chính đầu tiên; bất kỳ tạo phẩm liên quan nào đổi đều sinh checkpoint mới.
+func (cs *CheckpointStore) AppendArtifacts(scope domain.Scope, step string, artifacts ...string) (*domain.Checkpoint, error) {
+	if len(artifacts) == 0 {
+		return cs.Append(scope, step, "", "")
+	}
+	h := sha256.New()
+	for _, artifact := range artifacts {
+		data, err := cs.io.ReadFile(artifact)
+		if err != nil {
+			return nil, fmt.Errorf("digest artifact %s: %w", artifact, err)
+		}
+		_, _ = h.Write([]byte(artifact))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(data)
+		_, _ = h.Write([]byte{0})
+	}
+	return cs.Append(scope, step, artifacts[0], "sha256:"+hex.EncodeToString(h.Sum(nil)))
 }
 
 // Latest trả về checkpoint mới nhất của scope được chỉ định.
@@ -159,29 +183,47 @@ func (cs *CheckpointStore) Reset() error {
 	}
 	cs.seqGen.Store(0)
 	cs.cache = nil
+	cs.loadErr = nil
 	return nil
 }
 
-// readCheckpointsFile phân tích jsonl; bỏ qua các dòng lỗi định dạng để chịu được cắt ngắn cuối tệp.
-func readCheckpointsFile(path string) []domain.Checkpoint {
+// InitError trả về lỗi khi nạp bản sao checkpoint lúc khởi dựng. Store.Init phải kiểm tra nó trước,
+// tránh jsonl hỏng bị hiểu là "không có checkpoint".
+func (cs *CheckpointStore) InitError() error {
+	cs.io.mu.RLock()
+	defer cs.io.mu.RUnlock()
+	return cs.loadErr
+}
+
+// readCheckpointsFile phân tích jsonl nghiêm ngặt; tệp bị cắt ở đuôi cũng là lỗi lưu trữ cần cho người dùng thấy.
+func readCheckpointsFile(path string) ([]domain.Checkpoint, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 
 	var result []domain.Checkpoint
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lineNo := 0
 	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
+		lineNo++
+		raw := scanner.Bytes()
+		if len(raw) == 0 {
 			continue
 		}
 		var cp domain.Checkpoint
-		if json.Unmarshal(line, &cp) == nil {
-			result = append(result, cp)
+		if err := json.Unmarshal(raw, &cp); err != nil {
+			return nil, fmt.Errorf("parse %s line %d: %w", checkpointsFile, lineNo, err)
 		}
+		result = append(result, cp)
 	}
-	return result
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan %s: %w", checkpointsFile, err)
+	}
+	return result, nil
 }

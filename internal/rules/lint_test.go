@@ -1,12 +1,10 @@
 package rules
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 func TestLint_CleanText(t *testing.T) {
-	if vs := Lint("# 第一章 风起\n他迈步向前。\n夜色渐深。"); len(vs) != 0 {
+	// Văn tiếng Việt (chữ Latin có dấu) là nội dung bình thường, không được gắn cờ.
+	if vs := Lint("# Chương 1: Gió nổi\nAnh bước về phía trước, không ngoảnh lại.\nĐêm xuống dần."); len(vs) != 0 {
 		t.Errorf("clean text should pass: %+v", vs)
 	}
 }
@@ -24,24 +22,14 @@ func TestLint_MarkdownResidue(t *testing.T) {
 	}
 }
 
-func TestLint_NonCJKFragments(t *testing.T) {
-	text := "# 第一章\n他发现了一个pattern，这个pattern像DNA一样规律。"
-	vs := Lint(text)
-	var v *Violation
-	for i := range vs {
-		if vs[i].Rule == "non_cjk_fragments" {
-			v = &vs[i]
-			break
-		}
-	}
+func TestLint_ForeignScriptFragments(t *testing.T) {
+	text := "# Chương 1\nHắn nhận ra một 规律, cái 规律 ấy giống hệt привет."
+	v := findViolation(Lint(text), "foreign_script_fragments", "规律、привет")
 	if v == nil {
-		t.Fatalf("expected non_cjk violation: %+v", vs)
+		t.Fatalf("expected foreign script violation: %+v", Lint(text))
 	}
 	if v.Actual != 3 {
 		t.Errorf("total count: got %v want 3", v.Actual)
-	}
-	if !strings.Contains(v.Target, "pattern") || !strings.Contains(v.Target, "DNA") {
-		t.Errorf("examples should be distinct: %q", v.Target)
 	}
 	if v.Severity != SeverityWarning {
 		t.Errorf("severity: %v", v.Severity)

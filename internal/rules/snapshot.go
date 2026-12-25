@@ -33,7 +33,10 @@ const (
 )
 
 // SnapshotVersion là phiên bản schema ảnh chụp hiện tại, tiện cho di chuyển trong tương lai.
-const SnapshotVersion = 1
+// v2: chapter_words rời khỏi structured (số chữ là ràng buộc mềm về ngữ nghĩa, đi qua preferences).
+// Ảnh chụp v1 nạp thẳng vẫn tương thích: trường lạ bị bỏ qua khi giải tuần tự, lần lưu chồng kế tiếp tự hội tụ về v2;
+// cố ý không "lệch phiên bản thì dựng lại" — làm thế sẽ mất các quy tắc không tái tạo được do AddRuntimeRule nối thêm lúc chạy.
+const SnapshotVersion = 2
 
 // Candidate là kết quả ứng viên sau khi chuẩn hóa một nguồn đơn lẻ.
 //
@@ -76,9 +79,6 @@ func BuildSnapshot(cands []Candidate) Snapshot {
 		if s.Genre != "" {
 			snap.Structured.Genre = s.Genre
 		}
-		if s.ChapterWords != nil {
-			snap.Structured.ChapterWords = s.ChapterWords
-		}
 		if len(s.ForbiddenChars) > 0 {
 			snap.Structured.ForbiddenChars = s.ForbiddenChars
 		}
@@ -110,7 +110,7 @@ func BuildSnapshot(cands []Candidate) Snapshot {
 
 // OverlaySnapshot chồng một ứng viên ưu tiên cao lên ảnh chụp hiện có (ứng viên thắng).
 //
-// Dùng cho save_user_rules lúc chạy: không chuẩn hóa lại tất cả nguồn, chỉ ghi đè quy tắc mới vào ảnh chụp hiện tại —
+// Dùng cho hành động rules của Arbiter lúc chạy: không chuẩn hóa lại tất cả nguồn, chỉ ghi đè quy tắc mới vào ảnh chụp hiện tại —
 // structured ghi đè theo trường, preferences nối thêm một đoạn, sources/uncertain tích lũy, giáng cấp lan truyền.
 func OverlaySnapshot(base Snapshot, cand Candidate) Snapshot {
 	out := base
@@ -118,9 +118,6 @@ func OverlaySnapshot(base Snapshot, cand Candidate) Snapshot {
 	s := sanitizeStructured(cand.Structured)
 	if s.Genre != "" {
 		out.Structured.Genre = s.Genre
-	}
-	if s.ChapterWords != nil {
-		out.Structured.ChapterWords = s.ChapterWords
 	}
 	if len(s.ForbiddenChars) > 0 {
 		out.Structured.ForbiddenChars = s.ForbiddenChars
@@ -186,7 +183,6 @@ func SystemDefaults() Candidate {
 	return Candidate{
 		Source: "system_defaults",
 		Structured: Structured{
-			ChapterWords: &WordRange{Min: 3000, Max: 6000},
 			// Câu sáo AI là chuỗi cố định; checker khớp chuỗi con theo mặt chữ, các mẫu có biến (không phải X mà là Y) quy về tầng ngữ nghĩa.
 			ForbiddenPhrases: []string{"ở một mức độ nào đó", "đáng chú ý là", "không hiểu vì sao", "lẫn lộn đủ vị"},
 			FatigueWords: map[string]int{
@@ -198,40 +194,17 @@ func SystemDefaults() Candidate {
 	}
 }
 
-// sanitizeStructured thực thi "giá trị rỗng/bằng không = trường thiếu": bộ chuẩn hóa có thể thải ra genre:"", chapter_words.min:0
+// sanitizeStructured thực thi "giá trị rỗng/bằng không = trường thiếu": bộ chuẩn hóa có thể thải ra genre:""
 // dạng placeholder như vậy (thực chứng từ prototype), phải xem như chưa khai báo, tránh làm ô nhiễm quá trình hợp nhất và kiểm tra cơ học.
 func sanitizeStructured(s Structured) Structured {
 	out := Structured{}
 	if g := strings.TrimSpace(s.Genre); g != "" {
 		out.Genre = g
 	}
-	out.ChapterWords = sanitizeWordRange(s.ChapterWords)
 	out.ForbiddenChars = nonEmptyStrings(s.ForbiddenChars)
 	out.ForbiddenPhrases = nonEmptyStrings(s.ForbiddenPhrases)
 	out.FatigueWords = sanitizeFatigueWords(s.FatigueWords)
 	return out
-}
-
-// sanitizeWordRange xử lý giá trị bằng không và khoảng không hợp lệ: min/max đều bằng 0 nghĩa là không ràng buộc (loại bỏ);
-// một bên bằng 0 là hợp lệ (checker xem 0 là "không giới hạn phía đó"); min>max>0 không hợp lệ, loại bỏ toàn bộ đoạn.
-func sanitizeWordRange(r *WordRange) *WordRange {
-	if r == nil {
-		return nil
-	}
-	min, max := r.Min, r.Max
-	if min < 0 {
-		min = 0
-	}
-	if max < 0 {
-		max = 0
-	}
-	if min == 0 && max == 0 {
-		return nil
-	}
-	if max > 0 && min > max {
-		return nil
-	}
-	return &WordRange{Min: min, Max: max}
 }
 
 func nonEmptyStrings(in []string) []string {

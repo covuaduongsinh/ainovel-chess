@@ -19,12 +19,8 @@ import (
 //go:embed config.example.jsonc
 var exampleConfig string
 
-// NeedsSetup kiểm tra có cần hướng dẫn lần đầu không (kích hoạt khi file cấu hình không tồn tại).
-func NeedsSetup(flagPath string) bool {
-	if flagPath != "" {
-		_, err := os.Stat(flagPath)
-		return os.IsNotExist(err)
-	}
+// NeedsSetup kiểm tra có cần hướng dẫn lần đầu không (kích hoạt khi cả cấu hình toàn cục lẫn cấp dự án đều không tồn tại).
+func NeedsSetup() bool {
 	if p := DefaultConfigPath(); p != "" {
 		if _, err := os.Stat(p); err == nil {
 			return false
@@ -44,6 +40,15 @@ type setupProvider struct {
 	apiKeyOptional bool   // true nghĩa là API Key cho phép để trống
 }
 
+// ProviderPreset là mục danh mục provider dùng chung cho hướng dẫn lần đầu và lệnh /config lúc chạy.
+type ProviderPreset struct {
+	Name           string
+	Label          string
+	BaseURL        string
+	NeedType       bool
+	APIKeyOptional bool
+}
+
 var setupProviders = []setupProvider{
 	{name: "openrouter", label: "OpenRouter", baseURL: "https://openrouter.ai/api/v1"},
 	{name: ClaudeCodeProvider, label: "Claude Code (thuê bao qua proxy nội bộ)", baseURL: ClaudeCodeDefaultBaseURL, apiKeyOptional: true},
@@ -54,9 +59,22 @@ var setupProviders = []setupProvider{
 	{name: "qwen", label: "Qwen"},
 	{name: "glm", label: "GLM"},
 	{name: "grok", label: "Grok"},
+	{name: "mimo", label: "MiMo"},
 	{name: "ollama", label: "Ollama", baseURL: "http://localhost:11434/v1", apiKeyOptional: true},
 	{name: "bedrock", label: "Bedrock", apiKeyOptional: true},
 	{name: "custom", label: "Custom Proxy", needType: true, apiKeyOptional: true},
+}
+
+// ProviderPresets trả về một bản sao danh sách preset, có thể sửa an toàn.
+func ProviderPresets() []ProviderPreset {
+	out := make([]ProviderPreset, 0, len(setupProviders))
+	for _, preset := range setupProviders {
+		out = append(out, ProviderPreset{
+			Name: preset.name, Label: preset.label, BaseURL: preset.baseURL,
+			NeedType: preset.needType, APIKeyOptional: preset.apiKeyOptional,
+		})
+	}
+	return out
 }
 
 // RunSetup chạy hướng dẫn lần đầu, trả về cấu hình đã tạo.
@@ -132,7 +150,7 @@ func RunSetup() (Config, error) {
 		// (litellm đòi x-api-key khác rỗng, cầu nối nội bộ bỏ qua giá trị này).
 		pc = ClaudeCodeProviderConfig(baseURL, apiKey)
 
-		useBalanced, err := runConfirm("Bật tự-chọn model cân bằng? (Opus 4.8 cho Writer/Architect, Sonnet 4.6 cho Coordinator/Editor)")
+		useBalanced, err := runConfirm("Bật tự-chọn model cân bằng? (Opus 4.8 cho Writer/Architect, Sonnet 4.6 cho Editor)")
 		if err != nil {
 			return Config{}, err
 		}
@@ -146,7 +164,7 @@ func RunSetup() (Config, error) {
 		if useBalanced {
 			cfg.Roles = BalancedRoleConfigs(ClaudeCodeProvider)
 			cfg.ReasoningEffort = "medium"
-			printStepDone("Tự-chọn model", "Cân bằng (Writer/Architect: Opus 4.8; Coordinator/Editor: Sonnet 4.6)")
+			printStepDone("Tự-chọn model", "Cân bằng (Writer/Architect: Opus 4.8; Editor: Sonnet 4.6)")
 		} else {
 			printStepDone("Model", ClaudeDefaultModel)
 		}
@@ -162,6 +180,7 @@ func RunSetup() (Config, error) {
 		return Config{}, err
 	}
 	printStepDone("Model", modelName)
+	pc.Models = []ModelConfig{{Name: modelName}}
 
 	cfg := Config{
 		Provider:  providerName,

@@ -49,21 +49,30 @@ func ClaudeCodeProviderConfig(baseURL, apiKey string) ProviderConfig {
 		Type:    "anthropic",
 		APIKey:  apiKey,
 		BaseURL: baseURL,
-		Models:  append([]string(nil), ClaudeModelCatalog...),
+		Models:  claudeCatalogModels(),
 	}
+}
+
+// claudeCatalogModels chuyển ClaudeModelCatalog sang dạng mục mô hình của ProviderConfig.
+func claudeCatalogModels() []ModelConfig {
+	models := make([]ModelConfig, 0, len(ClaudeModelCatalog))
+	for _, id := range ClaudeModelCatalog {
+		models = append(models, ModelConfig{Name: id})
+	}
+	return models
 }
 
 // RolePreset là một mục trong preset gán model theo vai.
 type RolePreset struct {
-	Role   string // coordinator / architect / writer / editor
+	Role   string // architect / writer / editor
 	Model  string // ID model Claude (dạng gạch ngang)
 	Effort string // off/low/medium/high/xhigh/max — rỗng = kế thừa mặc định
 }
 
 // Preset keys cho tự-chọn model Claude.
 const (
-	PresetStandard = "standard" // "Chuẩn": Opus cho writer/architect, Sonnet cho coordinator/editor
-	PresetEconomy  = "economy"  // "Tiết kiệm": bỏ Opus — Sonnet cho writer/architect/editor, Haiku cho coordinator
+	PresetStandard = "standard" // "Chuẩn": Opus cho writer/architect, Sonnet cho editor
+	PresetEconomy  = "economy"  // "Tiết kiệm": bỏ Opus — Sonnet cho writer/architect/editor
 )
 
 // ClaudePreset là một cấu hình gán model theo vai có tên, dùng cho tự-chọn nhanh.
@@ -81,9 +90,8 @@ func ClaudePresets() []ClaudePreset {
 		{
 			Key:   PresetStandard,
 			Label: "Chuẩn (cân bằng)",
-			Desc:  "Opus cho Writer/Architect, Sonnet cho Coordinator/Editor — chất lượng cao nhất",
+			Desc:  "Opus cho Writer/Architect, Sonnet cho Editor — chất lượng cao nhất",
 			Roles: []RolePreset{
-				{Role: "coordinator", Model: "claude-sonnet-4-6", Effort: "medium"},
 				{Role: "architect", Model: "claude-opus-4-8", Effort: "high"},
 				{Role: "writer", Model: "claude-opus-4-8", Effort: "high"},
 				{Role: "editor", Model: "claude-sonnet-4-6", Effort: "medium"},
@@ -92,9 +100,8 @@ func ClaudePresets() []ClaudePreset {
 		{
 			Key:   PresetEconomy,
 			Label: "Tiết kiệm (vẫn tối ưu chất lượng)",
-			Desc:  "Bỏ Opus: Sonnet cho Writer/Architect/Editor, Haiku cho Coordinator — rẻ hơn nhưng giữ prose ở Sonnet",
+			Desc:  "Bỏ Opus: Sonnet cho Writer/Architect/Editor — rẻ hơn nhưng giữ prose ở Sonnet",
 			Roles: []RolePreset{
-				{Role: "coordinator", Model: "claude-haiku-4-5", Effort: "medium"},
 				{Role: "architect", Model: "claude-sonnet-4-6", Effort: "medium"},
 				{Role: "writer", Model: "claude-sonnet-4-6", Effort: "high"},
 				{Role: "editor", Model: "claude-sonnet-4-6", Effort: "medium"},
@@ -158,7 +165,7 @@ func (p ClaudePreset) HeadlineModel() (model, effort string) {
 	return "", ""
 }
 
-// Assignments trả về danh sách gán để áp preset: 4 vai + một mục "default" (theo writer),
+// Assignments trả về danh sách gán để áp preset: 3 vai + một mục "default" (theo writer),
 // nhờ đó thanh MÔ HÌNH (hiển thị model mặc định) đổi theo preset thay vì đứng yên.
 func (p ClaudePreset) Assignments() []RolePreset {
 	out := append([]RolePreset(nil), p.Roles...)

@@ -1,16 +1,54 @@
-﻿package tools
+package tools
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/voocel/ainovel-cli/internal/domain"
+	"github.com/voocel/ainovel-cli/internal/rules"
 	"github.com/voocel/ainovel-cli/internal/store"
+	"github.com/voocel/ainovel-cli/internal/stylestat"
 )
+
+func newTestContextTool(st *store.Store, refs References, style string) *ContextTool {
+	return NewContextTool(st, refs, style, NewStyleStatsIndex(st))
+}
+
+func TestBuildProgressStatusHidesLayeredCapacityEstimate(t *testing.T) {
+	st := store.NewStore(t.TempDir())
+	if err := st.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Progress.Save(&domain.Progress{TotalChapters: 66, Layered: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Outline.SaveLayeredOutline([]domain.VolumeOutline{{
+		Index: 1, Arcs: []domain.ArcOutline{
+			{Index: 1, Chapters: []domain.OutlineEntry{{Title: "Mot"}, {Title: "Hai"}}},
+			{Index: 2, EstimatedChapters: 64},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	result := map[string]any{}
+	newTestContextTool(st, References{}, "default").buildProgressStatus(result, &contextReads{})
+	status, ok := result["progress_status"].(map[string]any)
+	if !ok {
+		t.Fatalf("progress_status = %#v", result["progress_status"])
+	}
+	if status["dynamic_planning"] != true || status["outlined_chapters"] != 2 {
+		t.Fatalf("tiến độ quy hoạch động sai: %#v", status)
+	}
+	if _, exists := status["total_chapters"]; exists {
+		t.Fatalf("ước lượng dung lượng phân tầng không được lộ thành total_chapters: %#v", status)
+	}
+}
 
 func TestContextToolInjectsStyleStats(t *testing.T) {
 	dir := t.TempDir()
@@ -20,10 +58,15 @@ func TestContextToolInjectsStyleStats(t *testing.T) {
 	}
 
 	progress := &domain.Progress{TotalChapters: 10}
-	body := "# Chuong N\n他不是犹豫，而是恐惧。沉默了一息。像一道光。\n夜色降临。\n他离开了。"
+	body := "# 第N章\n他不是迟疑，而是恐惧。沉默了几息。像一道光。\n夜色落下。\n他走了。"
 	for ch := 1; ch <= 6; ch++ {
 		if err := st.Drafts.SaveFinalChapter(ch, body); err != nil {
 			t.Fatalf("SaveFinalChapter: %v", err)
+		}
+		if _, err := st.ChapterRecords.Accept(ch, domain.ChapterOriginGenerated, body, domain.ChapterFacts{
+			Title: fmt.Sprintf("Chuong %d", ch), Summary: "Tóm tắt", KeyEvents: []string{"Sự kiện"},
+		}, domain.StyleDelta{}); err != nil {
+			t.Fatalf("Accept: %v", err)
 		}
 		progress.CompletedChapters = append(progress.CompletedChapters, ch)
 	}
@@ -31,7 +74,7 @@ func TestContextToolInjectsStyleStats(t *testing.T) {
 		t.Fatalf("Save progress: %v", err)
 	}
 
-	tool := NewContextTool(st, References{}, "default")
+	tool := newTestContextTool(st, References{}, "default")
 	args, _ := json.Marshal(map[string]any{"chapter": 7})
 	raw, err := tool.Execute(context.Background(), args)
 	if err != nil {
@@ -66,6 +109,159 @@ func TestContextToolInjectsStyleStats(t *testing.T) {
 	}
 }
 
+func TestContextToolStyleStatsTitleSource(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		mixedFinals     bool
+		unwrittenPrefix bool
+		summaryFallback bool
+		withPrefix      int
+		withoutPrefix   int
+	}{
+		{name: "committed headings", mixedFinals: true, withPrefix: 3, withoutPrefix: 3},
+		{name: "unwritten outline", unwrittenPrefix: true},
+		{name: "summary fallback", summaryFallback: true, withPrefix: 1, withoutPrefix: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.NewStore(t.TempDir())
+			if err := st.Init(); err != nil {
+				t.Fatal(err)
+			}
+			progress := &domain.Progress{TotalChapters: 8}
+			var outline []domain.OutlineEntry
+			for ch := 1; ch <= 8; ch++ {
+				title := "Gió nổi"
+				if tc.unwrittenPrefix && ch > 6 {
+					title = "Chương 1 Chưa viết"
+				}
+				outline = append(outline, domain.OutlineEntry{Chapter: ch, Title: title})
+				if ch > 6 {
+					continue
+				}
+				body := "\n  # Gió nổi\nMàn đêm buông."
+				if tc.mixedFinals && ch%2 == 0 {
+					body = "\n  # Chương 1 Gió nổi\nMàn đêm buông."
+				}
+				summaryTitle := "Gió nổi"
+				if tc.summaryFallback && ch == 6 {
+					body = " \n\t"
+					summaryTitle = "Chương 1 Khởi đầu"
+				}
+				if err := st.Drafts.SaveFinalChapter(ch, body); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.ChapterRecords.Accept(ch, domain.ChapterOriginGenerated, body, domain.ChapterFacts{
+					Title: summaryTitle, Summary: "Tóm tắt", KeyEvents: []string{"Sự kiện"},
+				}, domain.StyleDelta{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.Summaries.SaveSummary(domain.ChapterSummary{Chapter: ch, Title: summaryTitle}); err != nil {
+					t.Fatal(err)
+				}
+				progress.CompletedChapters = append(progress.CompletedChapters, ch)
+			}
+			if err := st.Outline.SaveOutline(outline); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Progress.Save(progress); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := newTestContextTool(st, References{}, "default").Execute(context.Background(), json.RawMessage(`{"chapter":7}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload struct {
+				Episodic struct {
+					StyleStats *struct {
+						TitleFormats *struct {
+							WithPrefix    int `json:"with_prefix"`
+							WithoutPrefix int `json:"without_prefix"`
+						} `json:"title_formats"`
+					} `json:"style_stats"`
+				} `json:"episodic_memory"`
+			}
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Episodic.StyleStats == nil {
+				t.Fatal("expected style_stats")
+			}
+			formats := payload.Episodic.StyleStats.TitleFormats
+			if tc.withPrefix == 0 {
+				if formats != nil {
+					t.Fatalf("expected no title_formats, got %+v", formats)
+				}
+			} else if formats == nil || formats.WithPrefix != tc.withPrefix || formats.WithoutPrefix != tc.withoutPrefix {
+				t.Fatalf("title_formats = %+v, want with_prefix=%d without_prefix=%d", formats, tc.withPrefix, tc.withoutPrefix)
+			}
+		})
+	}
+}
+
+func TestStyleStatsTitleBoundsOversizedInput(t *testing.T) {
+	st := store.NewStore(t.TempDir())
+	if err := st.Init(); err != nil {
+		t.Fatal(err)
+	}
+	heading := "# Chương 1" + strings.Repeat("a", 8000)
+	body := heading + "\n" + strings.Repeat("。\n", 8000)
+	if err := st.Drafts.SaveFinalChapter(1, body); err != nil {
+		t.Fatal(err)
+	}
+	longSummary := strings.Repeat("a", stylestat.TitleScanBytes) + "Khởi đầu"
+	if err := st.Summaries.SaveSummary(domain.ChapterSummary{Chapter: 1, Title: longSummary}); err != nil {
+		t.Fatal(err)
+	}
+	tool := newTestContextTool(st, References{}, "default")
+	got := tool.styleStatsTitle(1, &contextReads{})
+	if len(got) == 0 || len(got) > stylestat.TitleScanBytes {
+		t.Fatalf("final title len=%d, bound=%d", len(got), stylestat.TitleScanBytes)
+	}
+	if !strings.HasPrefix(got, "# Chương 1") {
+		t.Fatalf("oversized final title = %q", got)
+	}
+	if strings.Contains(got, "Khởi đầu") {
+		t.Fatal("summary title overrode a non-empty final heading")
+	}
+
+	if err := st.Drafts.SaveFinalChapter(2, " \n\t"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Summaries.SaveSummary(domain.ChapterSummary{Chapter: 2, Title: longSummary}); err != nil {
+		t.Fatal(err)
+	}
+	got = tool.styleStatsTitle(2, &contextReads{})
+	if len(got) == 0 || len(got) > stylestat.TitleScanBytes {
+		t.Fatalf("summary title len=%d, bound=%d", len(got), stylestat.TitleScanBytes)
+	}
+	if strings.Contains(got, "Khởi đầu") {
+		t.Fatal("oversized summary title kept the tail past the scan bound")
+	}
+}
+
+func TestContextToolWarnsWhenOptionalDataIsCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	st := store.NewStore(dir)
+	if err := st.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta", "simulation_profile.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := newTestContextTool(st, References{}, "default").Execute(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	warnings, _ := got["_warnings"].([]any)
+	if len(warnings) == 0 || !strings.Contains(warnings[0].(string), "simulation_profile") {
+		t.Fatalf("dữ liệu tùy chọn hỏng phải cảnh báo tường minh: %+v", got["_warnings"])
+	}
+}
+
 func keysOf(m map[string]json.RawMessage) []string {
 	var keys []string
 	for k := range m {
@@ -74,59 +270,27 @@ func keysOf(m map[string]json.RawMessage) []string {
 	return keys
 }
 
-func TestContextToolReportsWarningsForCorruptedState(t *testing.T) {
+func TestContextToolRejectsCorruptCoreState(t *testing.T) {
 	dir := t.TempDir()
 	store := store.NewStore(dir)
 	if err := store.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "outline.json"), []byte("{invalid"), 0o644); err != nil {
-		t.Fatalf("write outline.json: %v", err)
-	}
 	if err := os.WriteFile(filepath.Join(dir, "meta", "progress.json"), []byte("{invalid"), 0o644); err != nil {
 		t.Fatalf("write progress.json: %v", err)
 	}
 
-	tool := NewContextTool(store, References{}, "default")
+	tool := newTestContextTool(store, References{}, "default")
 	args, err := json.Marshal(map[string]any{"chapter": 2})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
 
-	result, err := tool.Execute(context.Background(), args)
-	if err != nil {
-		t.Fatalf("Execute: %v", err)
+	_, err = tool.Execute(context.Background(), args)
+	if err == nil || !strings.Contains(err.Error(), "progress") {
+		t.Fatalf("sự kiện cốt lõi hỏng phải dừng lắp ngữ cảnh: %v", err)
 	}
-
-	var payload struct {
-		Warnings []string `json:"_warnings"`
-		Summary  string   `json:"_loading_summary"`
-	}
-	if err := json.Unmarshal(result, &payload); err != nil {
-		t.Fatalf("Unmarshal: %v", err)
-	}
-	if len(payload.Warnings) == 0 {
-		t.Fatal("expected context warnings for corrupted files")
-	}
-	if !containsWarning(payload.Warnings, "outline") {
-		t.Fatalf("expected outline warning, got %v", payload.Warnings)
-	}
-	if !containsWarning(payload.Warnings, "progress") {
-		t.Fatalf("expected progress warning, got %v", payload.Warnings)
-	}
-	if !strings.Contains(payload.Summary, "canhBao:") {
-		t.Fatalf("expected loading summary to contain warning count, got %q", payload.Summary)
-	}
-}
-
-func containsWarning(warnings []string, key string) bool {
-	for _, warning := range warnings {
-		if strings.Contains(warning, key) {
-			return true
-		}
-	}
-	return false
 }
 
 func TestContextToolChapterModeIncludesWorkingAndReferenceFields(t *testing.T) {
@@ -186,7 +350,7 @@ Nhan vat chinh bi buoc chuyen sang mot con duong tu hanh khac.
 	}); err != nil {
 		t.Fatalf("SaveWorldRules: %v", err)
 	}
-	if err := s.Progress.Init("test", 2); err != nil {
+	if err := s.Progress.Init(2); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 	if err := s.Summaries.SaveSummary(domain.ChapterSummary{
@@ -224,7 +388,7 @@ Nhan vat chinh bi buoc chuyen sang mot con duong tu hanh khac.
 		t.Fatalf("SetPlanningTier: %v", err)
 	}
 
-	tool := NewContextTool(s, References{
+	tool := newTestContextTool(s, References{
 		Consistency:      "Kiem tra nhat quan",
 		HookTechniques:   "Ky thuat moc cau",
 		QualityChecklist: "Danh sach kiem tra chat luong",
@@ -248,23 +412,38 @@ Nhan vat chinh bi buoc chuyen sang mot con duong tu hanh khac.
 		"premise",
 		"premise_sections",
 		"premise_structure",
-		"outline",
 		"world_rules",
 		"memory_policy",
-		"planning_tier",
 		"working_memory",
 		"episodic_memory",
 		"reference_pack",
-		"current_chapter_outline",
-		"recent_summaries",
-		"chapter_plan",
-		"chapter_contract",
-		"previous_tail",
-		"style_rules",
-		"references",
 	} {
 		if _, ok := payload[key]; !ok {
 			t.Fatalf("expected key %q in chapter context", key)
+		}
+	}
+	if _, ok := payload["outline"]; ok {
+		t.Fatal("chapter context must not include the whole outline")
+	}
+	working := payload["working_memory"].(map[string]any)
+	for _, key := range []string{"current_chapter_outline", "recent_summaries", "chapter_plan", "chapter_contract", "previous_tail"} {
+		if _, ok := working[key]; !ok {
+			t.Fatalf("expected working_memory.%s", key)
+		}
+	}
+	episodic := payload["episodic_memory"].(map[string]any)
+	if _, ok := episodic["planning_tier"]; !ok {
+		t.Fatal("expected episodic_memory.planning_tier")
+	}
+	referencePack := payload["reference_pack"].(map[string]any)
+	for _, key := range []string{"style_rules", "references"} {
+		if _, ok := referencePack[key]; !ok {
+			t.Fatalf("expected reference_pack.%s", key)
+		}
+	}
+	for _, key := range []string{"planning_tier", "current_chapter_outline", "recent_summaries", "chapter_plan", "chapter_contract", "previous_tail", "style_rules", "references"} {
+		if _, ok := payload[key]; ok {
+			t.Fatalf("unexpected top-level memory field %q", key)
 		}
 	}
 }
@@ -274,6 +453,15 @@ func TestContextToolArchitectModeIncludesPlanningAndFoundation(t *testing.T) {
 	s := store.NewStore(dir)
 	if err := s.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
+	}
+	if err := s.Progress.Init(6); err != nil {
+		t.Fatalf("InitProgress: %v", err)
+	}
+	if err := s.Progress.SetLayered(true); err != nil {
+		t.Fatalf("SetLayered: %v", err)
+	}
+	if err := s.Progress.UpdateVolumeArc(1, 1); err != nil {
+		t.Fatalf("UpdateVolumeArc: %v", err)
 	}
 	if err := s.Outline.SavePremise(`## Đề tài và tông điệu
 Phieu luu quan chung, thiên ve su thi lanh lung.
@@ -345,6 +533,11 @@ Trat tu nen do ai dinh nghia.
 	}); err != nil {
 		t.Fatalf("SaveLayeredOutline: %v", err)
 	}
+	if err := s.Summaries.SaveArcSummary(domain.ArcSummary{
+		Volume: 1, Arc: 1, Title: "Len duong", Summary: "Đội được lập nhưng rạn nứt vì bất đồng về sự thật.", KeyEvents: []string{"Lập đội", "Bất đồng nảy sinh"},
+	}); err != nil {
+		t.Fatalf("SaveArcSummary: %v", err)
+	}
 	if err := s.Outline.SaveCompass(domain.StoryCompass{
 		EndingDirection: "Vach tran su that co dai",
 		EstimatedScale:  "Du kien 3 tap",
@@ -362,7 +555,7 @@ Trat tu nen do ai dinh nghia.
 		t.Fatalf("SetPlanningTier: %v", err)
 	}
 
-	tool := NewContextTool(s, References{
+	tool := newTestContextTool(s, References{
 		OutlineTemplate:   "Mau dan y",
 		CharacterTemplate: "Mau nhan vat",
 		LongformPlanning:  "Ke hoach truyen dai",
@@ -382,54 +575,280 @@ Trat tu nen do ai dinh nghia.
 		t.Fatalf("Unmarshal: %v", err)
 	}
 
-	for _, key := range []string{
-		"memory_policy",
-		"planning_tier",
-		"planning_memory",
-		"foundation_memory",
-		"reference_pack",
-		"premise_sections",
-		"premise_structure",
-		"characters",
-		"layered_outline",
-		"skeleton_arcs",
-		"compass",
-		"style_rules",
-		"references",
-		"foundation_status",
-	} {
+	for _, key := range []string{"memory_policy", "planning_memory", "foundation_memory", "reference_pack"} {
 		if _, ok := payload[key]; !ok {
 			t.Fatalf("expected key %q in architect context", key)
 		}
 	}
+	planning := payload["planning_memory"].(map[string]any)
+	for _, key := range []string{"planning_tier", "layered_outline", "skeleton_arcs", "arc_summaries", "compass"} {
+		if _, ok := planning[key]; !ok {
+			t.Fatalf("expected planning_memory.%s", key)
+		}
+	}
+	foundation := payload["foundation_memory"].(map[string]any)
+	for _, key := range []string{"premise", "premise_sections", "premise_structure", "characters", "foundation_status"} {
+		if _, ok := foundation[key]; !ok {
+			t.Fatalf("expected foundation_memory.%s", key)
+		}
+	}
+	referencePack := payload["reference_pack"].(map[string]any)
+	for _, key := range []string{"style_rules", "references"} {
+		if _, ok := referencePack[key]; !ok {
+			t.Fatalf("expected reference_pack.%s", key)
+		}
+	}
+	for _, key := range []string{"planning_tier", "layered_outline", "skeleton_arcs", "arc_summaries", "compass", "premise", "premise_sections", "premise_structure", "characters", "foundation_status", "style_rules", "references"} {
+		if _, ok := payload[key]; ok {
+			t.Fatalf("unexpected top-level memory field %q", key)
+		}
+	}
 }
 
-func TestTrimByBudgetRemovesMirroredMemoryKeys(t *testing.T) {
-	result := map[string]any{
-		"references": map[string]string{
-			"a": strings.Repeat("x", 200),
-			"b": strings.Repeat("y", 200),
-		},
-		"reference_pack": map[string]any{
-			"references": map[string]string{
-				"a": strings.Repeat("x", 200),
-				"b": strings.Repeat("y", 200),
-			},
-			"style_rules": []string{"Kiem che"},
-		},
+func TestContextToolArchitectModeIncludesFlatOutline(t *testing.T) {
+	s := store.NewStore(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Outline.SaveOutline([]domain.OutlineEntry{{Chapter: 1, Title: "Mo dau"}}); err != nil {
+		t.Fatal(err)
 	}
 
-	trimByBudget(result, 80)
+	raw, err := newTestContextTool(s, References{}, "default").Execute(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	planning := payload["planning_memory"].(map[string]any)
+	if _, ok := planning["outline"]; !ok {
+		t.Fatal("expected planning_memory.outline")
+	}
+	if _, ok := payload["outline"]; ok {
+		t.Fatal("unexpected top-level outline")
+	}
+}
 
-	if _, ok := result["references"]; ok {
-		t.Fatal("expected top-level references to be trimmed")
+func TestProjectLayeredOutlineKeepsOnlyFocusedArcDetails(t *testing.T) {
+	volumes := []domain.VolumeOutline{{
+		Index: 1,
+		Arcs: []domain.ArcOutline{
+			{Index: 1, Chapters: []domain.OutlineEntry{{Title: "Mot"}, {Title: "Hai"}}},
+			{Index: 2, Chapters: []domain.OutlineEntry{{Title: "Ba"}, {Title: "Bốn"}}},
+		},
+	}}
+
+	projected, detailIncluded := projectLayeredOutlineForPlanning(volumes, 2, 1, 2)
+	if !detailIncluded {
+		t.Fatal("expected focused arc details")
 	}
-	pack, ok := result["reference_pack"].(map[string]any)
-	if !ok {
-		t.Fatal("expected reference_pack to remain available")
+	if got := projected[0].Arcs[0]; got.Status != "completed" || len(got.Chapters) != 0 || !got.ChaptersOmitted || got.StartChapter != 1 || got.EndChapter != 2 {
+		t.Fatalf("completed arc projection = %+v", got)
 	}
-	if _, ok := pack["references"]; ok {
-		t.Fatal("expected mirrored references to be trimmed from reference_pack")
+	if got := projected[0].Arcs[1]; got.Status != "expanded" || len(got.Chapters) != 2 || got.StartChapter != 3 || got.EndChapter != 4 {
+		t.Fatalf("future arc projection = %+v", got)
+	}
+}
+
+func TestContextToolLongLayeredPlanningProjectsFocusedArc(t *testing.T) {
+	s := store.NewStore(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	volumes := make([]domain.VolumeOutline, 10)
+	chapter := 0
+	for vi := range volumes {
+		volumes[vi] = domain.VolumeOutline{Index: vi + 1, Title: fmt.Sprintf("Tập %d", vi+1), Theme: strings.Repeat("Chủ đề", 10)}
+		for ai := 0; ai < 10; ai++ {
+			arc := domain.ArcOutline{Index: ai + 1, Title: fmt.Sprintf("Cung %d", ai+1), Goal: strings.Repeat("Mục tiêu", 20)}
+			for ci := 0; ci < 5; ci++ {
+				chapter++
+				arc.Chapters = append(arc.Chapters, domain.OutlineEntry{
+					Title: fmt.Sprintf("Chuong %d", chapter), CoreEvent: strings.Repeat("sự kiện then chốt", 30),
+					Hook: strings.Repeat("hồi hộp", 20), Scenes: []string{strings.Repeat("cảnh", 20)},
+				})
+			}
+			volumes[vi].Arcs = append(volumes[vi].Arcs, arc)
+		}
+	}
+	if err := s.Outline.SaveLayeredOutline(volumes); err != nil {
+		t.Fatal(err)
+	}
+	completed := make([]int, 297)
+	for i := range completed {
+		completed[i] = i + 1
+	}
+	if err := s.Progress.Save(&domain.Progress{
+		Phase: domain.PhaseWriting, Layered: true, CompletedChapters: completed,
+		CurrentVolume: 6, CurrentArc: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := newTestContextTool(s, References{}, "default").Execute(context.Background(), json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		PlanningMemory struct {
+			LayeredOutline []planningVolumeOutline `json:"layered_outline"`
+		} `json:"planning_memory"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	current := payload.PlanningMemory.LayeredOutline[5].Arcs[9]
+	if len(current.Chapters) != 5 {
+		t.Fatalf("current arc chapters = %d, want 5", len(current.Chapters))
+	}
+	future := payload.PlanningMemory.LayeredOutline[6].Arcs[0]
+	if len(future.Chapters) != 0 || !future.ChaptersOmitted {
+		t.Fatalf("future arc projection = %+v", future)
+	}
+
+	focusedRaw, err := newTestContextTool(s, References{}, "default").Execute(
+		context.Background(),
+		json.RawMessage(`{"volume":7,"arc":1}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var focusedPayload struct {
+		PlanningMemory struct {
+			LayeredOutline []planningVolumeOutline `json:"layered_outline"`
+		} `json:"planning_memory"`
+	}
+	if err := json.Unmarshal(focusedRaw, &focusedPayload); err != nil {
+		t.Fatal(err)
+	}
+	focused := focusedPayload.PlanningMemory.LayeredOutline[6].Arcs[0]
+	if len(focused.Chapters) != 5 || focused.ChaptersOmitted {
+		t.Fatalf("focused arc projection = %+v", focused)
+	}
+}
+
+func TestContextToolReadsFocusedPlanningScope(t *testing.T) {
+	s := store.NewStore(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	tool := newTestContextTool(s, References{}, "default")
+	if _, err := tool.Execute(context.Background(), json.RawMessage(`{"volume":1}`)); err == nil || !strings.Contains(err.Error(), "provided together") {
+		t.Fatalf("expected paired planning scope error, got %v", err)
+	}
+	if err := s.Outline.SaveLayeredOutline([]domain.VolumeOutline{{Index: 1, Arcs: []domain.ArcOutline{
+		{Index: 1, Chapters: []domain.OutlineEntry{{Title: "Mở màn"}}},
+		{Index: 2, Title: "Sóng ngầm", Goal: "tìm ra thế lực sau màn", EstimatedChapters: 6},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Progress.Save(&domain.Progress{CompletedChapters: []int{1}, CurrentVolume: 1, CurrentArc: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Execute(context.Background(), json.RawMessage(`{"volume":2,"arc":1}`)); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected missing planning scope error, got %v", err)
+	}
+	skeletonRaw, err := tool.Execute(context.Background(), json.RawMessage(`{"volume":1,"arc":2}`))
+	if err != nil {
+		t.Fatalf("focused skeleton arc: %v", err)
+	}
+	var skeletonPayload struct {
+		PlanningMemory struct {
+			LayeredOutline []planningVolumeOutline `json:"layered_outline"`
+		} `json:"planning_memory"`
+	}
+	if err := json.Unmarshal(skeletonRaw, &skeletonPayload); err != nil {
+		t.Fatal(err)
+	}
+	prior := skeletonPayload.PlanningMemory.LayeredOutline[0].Arcs[0]
+	if len(prior.Chapters) != 0 || !prior.ChaptersOmitted {
+		t.Fatalf("unfocused prior arc = %+v", prior)
+	}
+	skeleton := skeletonPayload.PlanningMemory.LayeredOutline[0].Arcs[1]
+	if skeleton.Status != "skeleton" || skeleton.Title != "Sóng ngầm" || skeleton.Goal != "tìm ra thế lực sau màn" || skeleton.EstimatedChapters != 6 || len(skeleton.Chapters) != 0 {
+		t.Fatalf("focused skeleton = %+v", skeleton)
+	}
+
+	if err := s.Outline.SaveLayeredOutline([]domain.VolumeOutline{{
+		Index: 1,
+		Arcs: []domain.ArcOutline{{
+			Index:    1,
+			Chapters: []domain.OutlineEntry{{Title: "Mot"}, {Title: "Hai"}},
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Progress.Save(&domain.Progress{CompletedChapters: []int{1, 2}, CurrentVolume: 1, CurrentArc: 1}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := tool.Execute(context.Background(), json.RawMessage(`{"volume":1,"arc":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		PlanningMemory struct {
+			LayeredOutline []planningVolumeOutline `json:"layered_outline"`
+			OutlineDetail  map[string]int          `json:"outline_detail"`
+		} `json:"planning_memory"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	focused := payload.PlanningMemory.LayeredOutline[0].Arcs[0]
+	if focused.Status != "completed" || len(focused.Chapters) != 2 || focused.ChaptersOmitted {
+		t.Fatalf("completed focused arc projection = %+v", focused)
+	}
+	if payload.PlanningMemory.OutlineDetail["volume"] != 1 || payload.PlanningMemory.OutlineDetail["arc"] != 1 {
+		t.Fatalf("outline detail = %+v", payload.PlanningMemory.OutlineDetail)
+	}
+
+	if err := s.Outline.ClearLayeredOutline(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Execute(context.Background(), json.RawMessage(`{"volume":1,"arc":1}`)); err == nil || !strings.Contains(err.Error(), "requires a layered outline") {
+		t.Fatalf("expected flat outline planning scope error, got %v", err)
+	}
+}
+
+func TestContextToolWriterDoesNotIncludeWholeOutline(t *testing.T) {
+	s := store.NewStore(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	outline := make([]domain.OutlineEntry, 200)
+	for i := range outline {
+		outline[i] = domain.OutlineEntry{
+			Chapter: i + 1, Title: fmt.Sprintf("Chuong %d", i+1),
+			CoreEvent: strings.Repeat("Sự kiện", 20), Hook: strings.Repeat("hồi hộp", 10),
+		}
+	}
+	if err := s.Outline.SaveOutline(outline); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Progress.Save(&domain.Progress{Phase: domain.PhaseWriting, TotalChapters: 200}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := newTestContextTool(s, References{}, "default").Execute(context.Background(), json.RawMessage(`{"chapter":100}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := payload["outline"]; ok {
+		t.Fatal("writer payload must not include the whole outline")
+	}
+	working := payload["working_memory"].(map[string]any)
+	if _, ok := working["current_chapter_outline"]; !ok {
+		t.Fatal("writer payload must retain the current chapter outline")
+	}
+	window, ok := working["outline_window"].([]any)
+	if !ok || len(window) != domain.ReviewInterval {
+		t.Fatalf("writer outline window = %T/%d, want %d entries", working["outline_window"], len(window), domain.ReviewInterval)
 	}
 }
 
@@ -445,7 +864,7 @@ func TestContextToolSelectedMemoryRecallsStoryThreadsAndReviewLessons(t *testing
 	}); err != nil {
 		t.Fatalf("SaveOutline: %v", err)
 	}
-	if err := s.Progress.Init("test", 8); err != nil {
+	if err := s.Progress.Init(8); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 	if err := s.World.SaveForeshadowLedger([]domain.ForeshadowEntry{
@@ -484,7 +903,7 @@ func TestContextToolSelectedMemoryRecallsStoryThreadsAndReviewLessons(t *testing
 		t.Fatalf("SaveReview: %v", err)
 	}
 
-	tool := NewContextTool(s, References{}, "default")
+	tool := newTestContextTool(s, References{}, "default")
 	args, err := json.Marshal(map[string]any{"chapter": 2})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -546,7 +965,7 @@ func TestContextToolSelectedMemorySurfacesAgingForeshadow(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveOutline: %v", err)
 	}
-	if err := s.Progress.Init("test", 60); err != nil {
+	if err := s.Progress.Init(60); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 	// 6 muc du nguong goi lai; hai muc dau tuoi >=30 (treo lau), bon muc sau tuoi <30 (gan day).
@@ -561,7 +980,7 @@ func TestContextToolSelectedMemorySurfacesAgingForeshadow(t *testing.T) {
 		t.Fatalf("SaveForeshadowLedger: %v", err)
 	}
 
-	tool := NewContextTool(s, References{}, "default")
+	tool := newTestContextTool(s, References{}, "default")
 	args, err := json.Marshal(map[string]any{"chapter": 50})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -608,7 +1027,7 @@ func TestContextToolSelectedMemoryIncludesGlobalReviewLessons(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveOutline: %v", err)
 	}
-	if err := s.Progress.Init("test", 6); err != nil {
+	if err := s.Progress.Init(6); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 	if err := s.World.SaveReview(domain.ReviewEntry{
@@ -623,7 +1042,7 @@ func TestContextToolSelectedMemoryIncludesGlobalReviewLessons(t *testing.T) {
 		t.Fatalf("SaveReview(global): %v", err)
 	}
 
-	tool := NewContextTool(s, References{}, "default")
+	tool := newTestContextTool(s, References{}, "default")
 	args, err := json.Marshal(map[string]any{"chapter": 2})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -658,7 +1077,7 @@ func TestContextToolKeepsFullForeshadowWhenRecallNotTriggered(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveOutline: %v", err)
 	}
-	if err := s.Progress.Init("test", 4); err != nil {
+	if err := s.Progress.Init(4); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 	if err := s.World.SaveForeshadowLedger([]domain.ForeshadowEntry{
@@ -668,7 +1087,7 @@ func TestContextToolKeepsFullForeshadowWhenRecallNotTriggered(t *testing.T) {
 		t.Fatalf("SaveForeshadowLedger: %v", err)
 	}
 
-	tool := NewContextTool(s, References{}, "default")
+	tool := newTestContextTool(s, References{}, "default")
 	args, err := json.Marshal(map[string]any{"chapter": 2})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -682,7 +1101,8 @@ func TestContextToolKeepsFullForeshadowWhenRecallNotTriggered(t *testing.T) {
 	if err := json.Unmarshal(result, &payload); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if _, ok := payload["foreshadow_ledger"]; !ok {
+	episodic := payload["episodic_memory"].(map[string]any)
+	if _, ok := episodic["foreshadow_ledger"]; !ok {
 		t.Fatal("expected full foreshadow ledger to remain when selected recall is not triggered")
 	}
 	if _, ok := payload["selected_memory"]; ok {
@@ -702,21 +1122,21 @@ func TestContextToolFallsBackToFullForeshadowWhenSelectionIsTooSparse(t *testing
 	}); err != nil {
 		t.Fatalf("SaveOutline: %v", err)
 	}
-	if err := s.Progress.Init("test", 8); err != nil {
+	if err := s.Progress.Init(8); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 	if err := s.World.SaveForeshadowLedger([]domain.ForeshadowEntry{
-		{ID: "old_debt", Description: "Mon no cu tu thoi bat dau hanh trinh", PlantedAt: 1, Status: "planted"},
-		{ID: "missing_elder", Description: "Truong boi bien mat bat minh", PlantedAt: 1, Status: "planted"},
-		{ID: "strange_relic", Description: "Vat the ky la trong kho bao vat", PlantedAt: 1, Status: "planted"},
-		{ID: "blood_feud", Description: "Thu han tu nhieu doi ve truoc", PlantedAt: 1, Status: "planted"},
-		{ID: "lost_map", Description: "Ban do bi mat dan den noi bi an", PlantedAt: 1, Status: "planted"},
-		{ID: "sealed_letter", Description: "La thu bi phong kin tu nguoi cha", PlantedAt: 1, Status: "planted"},
+		{ID: "trial_invite", Description: "Muc dich that su cua loi moi thu thach noi mon", PlantedAt: 1, Status: "planted"},
+		{ID: "trial_rules", Description: "Bia khac con sot lai trong hang da bi phong kin", PlantedAt: 1, Status: "planted"},
+		{ID: "outer_disciple", Description: "Mon no cu cua de tu ben ngoai", PlantedAt: 1, Status: "planted"},
+		{ID: "elder_token", Description: "Nguon goc the bai trong tay truong boi", PlantedAt: 1, Status: "planted"},
+		{ID: "hidden_gate", Description: "Canh cua bi mat phia sau buc tuong da", PlantedAt: 1, Status: "planted"},
+		{ID: "trial_bet", Description: "Nguoi dieu phoi cuoc dat cuoc an ngam", PlantedAt: 1, Status: "planted"},
 	}); err != nil {
 		t.Fatalf("SaveForeshadowLedger: %v", err)
 	}
 
-	tool := NewContextTool(s, References{}, "default")
+	tool := newTestContextTool(s, References{}, "default")
 	args, err := json.Marshal(map[string]any{"chapter": 2})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -730,7 +1150,8 @@ func TestContextToolFallsBackToFullForeshadowWhenSelectionIsTooSparse(t *testing
 	if err := json.Unmarshal(result, &payload); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if _, ok := payload["foreshadow_ledger"]; !ok {
+	episodic := payload["episodic_memory"].(map[string]any)
+	if _, ok := episodic["foreshadow_ledger"]; !ok {
 		t.Fatal("expected full foreshadow ledger when selection is too sparse")
 	}
 	if selected, ok := payload["selected_memory"].(map[string]any); ok {
@@ -755,11 +1176,16 @@ func TestContextToolInjectsRewriteBriefForPendingRewriteChapter(t *testing.T) {
 	if err := s.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := s.Progress.Init("test", 3); err != nil {
+	if err := s.Progress.Init(3); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 	if err := s.Progress.MarkChapterComplete(2, 3000, "", ""); err != nil {
 		t.Fatalf("MarkChapterComplete: %v", err)
+	}
+	if _, err := s.ChapterRecords.Accept(2, domain.ChapterOriginGenerated, "nội dung", domain.ChapterFacts{
+		Title: "Chương 2", Summary: "Tóm tắt", KeyEvents: []string{"Sự kiện"},
+	}, domain.StyleDelta{}); err != nil {
+		t.Fatalf("Accept: %v", err)
 	}
 	if err := s.Progress.SetPendingRewrites([]int{2}, "Nhip do le te, can nen la nua dau"); err != nil {
 		t.Fatalf("SetPendingRewrites: %v", err)
@@ -777,7 +1203,7 @@ func TestContextToolInjectsRewriteBriefForPendingRewriteChapter(t *testing.T) {
 		t.Fatalf("SaveReview: %v", err)
 	}
 
-	tool := NewContextTool(s, References{}, "default")
+	tool := newTestContextTool(s, References{}, "default")
 	args, err := json.Marshal(map[string]any{"chapter": 2})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -791,9 +1217,10 @@ func TestContextToolInjectsRewriteBriefForPendingRewriteChapter(t *testing.T) {
 	if err := json.Unmarshal(result, &payload); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	brief, ok := payload["rewrite_brief"].(map[string]any)
+	working := payload["working_memory"].(map[string]any)
+	brief, ok := working["rewrite_brief"].(map[string]any)
 	if !ok {
-		t.Fatalf("expected rewrite_brief in chapter context, got %T", payload["rewrite_brief"])
+		t.Fatalf("expected working_memory.rewrite_brief, got %T", working["rewrite_brief"])
 	}
 	if got := brief["reason"]; got != "Nhip do le te, can nen la nua dau" {
 		t.Fatalf("expected rewrite reason, got %v", got)
@@ -815,11 +1242,11 @@ func TestContextToolOmitsRewriteBriefForNormalChapter(t *testing.T) {
 	if err := s.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := s.Progress.Init("test", 3); err != nil {
+	if err := s.Progress.Init(3); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 
-	tool := NewContextTool(s, References{}, "default")
+	tool := newTestContextTool(s, References{}, "default")
 	args, err := json.Marshal(map[string]any{"chapter": 2})
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -833,8 +1260,55 @@ func TestContextToolOmitsRewriteBriefForNormalChapter(t *testing.T) {
 	if err := json.Unmarshal(result, &payload); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if _, ok := payload["rewrite_brief"]; ok {
+	working := payload["working_memory"].(map[string]any)
+	if _, ok := working["rewrite_brief"]; ok {
 		t.Fatal("expected no rewrite_brief for chapter outside PendingRewrites")
+	}
+}
+
+func TestContextToolLoadsArcReviewAffectingEarlierChapter(t *testing.T) {
+	s := store.NewStore(t.TempDir())
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Progress.Init(4); err != nil {
+		t.Fatal(err)
+	}
+	for chapter := 1; chapter <= 4; chapter++ {
+		if err := s.Progress.MarkChapterComplete(chapter, 100, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ChapterRecords.Accept(chapter, domain.ChapterOriginGenerated, "nội dung", domain.ChapterFacts{
+			Title: fmt.Sprintf("Chuong %d", chapter), Summary: "Tóm tắt", KeyEvents: []string{"Sự kiện"},
+		}, domain.StyleDelta{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Progress.SetPendingRewrites([]int{3}, "viết lại theo đánh giá cung"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.World.SaveReview(domain.ReviewEntry{
+		Chapter: 4, Scope: "arc", Verdict: "polish", Summary: "cung hai cần nén nhịp", AffectedChapters: []int{3},
+		Issues: []domain.ConsistencyIssue{{
+			Type: "pacing", Severity: "error", Description: "chương 3 dẫn dắt quá dài", Evidence: "xung đột đến muộn",
+			Chapters: []int{3}, RequiresChange: true,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := newTestContextTool(s, References{}, "default").Execute(context.Background(), json.RawMessage(`{"chapter":3}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(result, &payload); err != nil {
+		t.Fatal(err)
+	}
+	working := payload["working_memory"].(map[string]any)
+	brief, _ := working["rewrite_brief"].(map[string]any)
+	if brief == nil || !strings.Contains(fmt.Sprint(brief["review_summary"]), "cung hai") {
+		t.Fatalf("expected arc review handoff for chapter 3, got %#v", brief)
 	}
 }
 
@@ -846,11 +1320,11 @@ func TestContextToolDoesNotInjectUserDirectives(t *testing.T) {
 	if err := s.Init(); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := s.Progress.Init("test", 3); err != nil {
+	if err := s.Progress.Init(3); err != nil {
 		t.Fatalf("InitProgress: %v", err)
 	}
 
-	tool := NewContextTool(s, References{}, "default")
+	tool := newTestContextTool(s, References{}, "default")
 	for name, chapter := range map[string]int{"writer": 1, "architect": 0} {
 		args, _ := json.Marshal(map[string]any{"chapter": chapter})
 		result, err := tool.Execute(context.Background(), args)
@@ -872,5 +1346,57 @@ func TestContextToolDoesNotInjectUserDirectives(t *testing.T) {
 		if _, ok := working["user_rules"].(map[string]any); !ok {
 			t.Errorf("[%s] working_memory.user_rules nen duoc tiem on dinh", name)
 		}
+	}
+}
+
+func TestContextToolComputesRuleViolationsFromAcceptedContent(t *testing.T) {
+	dir := t.TempDir()
+	st := store.NewStore(dir)
+	if err := st.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if err := st.Progress.Save(&domain.Progress{TotalChapters: 3, Phase: domain.PhaseWriting}); err != nil {
+		t.Fatalf("progress: %v", err)
+	}
+	snap := rules.BuildSnapshot([]rules.Candidate{{
+		Source: "test", Structured: rules.Structured{ForbiddenPhrases: []string{"ạ"}},
+	}})
+	if err := st.UserRules.Save(&snap); err != nil {
+		t.Fatalf("save rules: %v", err)
+	}
+	if _, err := st.ChapterRecords.Accept(2, domain.ChapterOriginGenerated, "Ừ, ạ.", domain.ChapterFacts{
+		Title: "Chương 2", Summary: "ngoảnh lại", KeyEvents: []string{"ngoảnh lại"},
+	}, domain.StyleDelta{}); err != nil {
+		t.Fatalf("accept chapter: %v", err)
+	}
+
+	tool := newTestContextTool(st, References{}, "default")
+	args, _ := json.Marshal(map[string]any{"chapter": 2})
+	raw, err := tool.Execute(context.Background(), args)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	vs, ok := result["rule_violations"].([]any)
+	if !ok || len(vs) != 1 {
+		t.Fatalf("rule_violations phải được bơm vào ngữ cảnh chương, got %v", result["rule_violations"])
+	}
+
+	// Quy tắc đổi thì cùng chính văn đã tiếp nhận phải tính lại ngay theo quy tắc mới, không giữ kết quả cũ.
+	updated := rules.BuildSnapshot([]rules.Candidate{{Source: "test"}})
+	if err := st.UserRules.Save(&updated); err != nil {
+		t.Fatalf("update rules: %v", err)
+	}
+	raw3, err := tool.Execute(context.Background(), args)
+	if err != nil {
+		t.Fatalf("Execute updated rules: %v", err)
+	}
+	var result3 map[string]any
+	_ = json.Unmarshal(raw3, &result3)
+	if _, has := result3["rule_violations"]; has {
+		t.Fatal("sau khi cập nhật quy tắc không được sót rule_violations cũ")
 	}
 }

@@ -7,6 +7,23 @@ import (
 	"github.com/voocel/ainovel-cli/internal/domain"
 )
 
+func TestUnverifiedReviewRevisions(t *testing.T) {
+	version := domain.ChapterVersion{Chapter: 3, Revision: 2, ContentSHA256: "revised"}
+	review := &domain.ReviewEntry{Chapter: 4, Scope: "arc", RevisedChapters: []domain.ChapterVersion{version}}
+	snap := &Snapshot{Reviews: map[int]*domain.ReviewEntry{4: review}}
+	if findings := UnverifiedReviewRevisions(snap); len(findings) != 1 || findings[0].AutoLevel != AutoNone {
+		t.Fatalf("nội dung đã sửa chưa kiểm lại phải được hiển thị, nhưng không được tự giao việc: %+v", findings)
+	}
+	review.Recheck = &domain.ReviewRecheck{Chapters: []int{3}, Result: &domain.ReviewRecheckResult{Basis: []domain.ChapterVersion{version}}}
+	if findings := UnverifiedReviewRevisions(snap); len(findings) != 0 {
+		t.Fatalf("cùng phiên bản đã kiểm lại không được cảnh báo lặp: %+v", findings)
+	}
+	review.RevisedChapters[0].Revision++
+	if findings := UnverifiedReviewRevisions(snap); len(findings) != 1 {
+		t.Fatalf("làm lại lần nữa không được dùng lại kết quả kiểm lại của bản cũ: %+v", findings)
+	}
+}
+
 func TestHookWeakChain(t *testing.T) {
 	snap := &Snapshot{
 		Reviews: map[int]*domain.ReviewEntry{

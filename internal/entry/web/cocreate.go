@@ -165,14 +165,14 @@ func (b *coCreateBridge) start() error {
 			return err
 		}
 	} else {
-		plan, err := sess.BuildPlan()
+		prompt, err := sess.BuildPrompt()
 		if err != nil {
 			return err
 		}
-		if err := b.s.eng.PrepareUserRules(context.Background(), plan.RawPrompt); err != nil {
+		if err := b.s.eng.PrepareUserRules(context.Background(), prompt); err != nil {
 			return err
 		}
-		if err := b.s.eng.StartPrepared(plan.StartPrompt); err != nil {
+		if err := b.s.eng.StartPrepared(prompt); err != nil {
 			return err
 		}
 	}

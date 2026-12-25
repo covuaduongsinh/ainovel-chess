@@ -3,14 +3,15 @@ package host
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/voocel/agentcore"
 	"github.com/voocel/ainovel-cli/internal/domain"
 	storepkg "github.com/voocel/ainovel-cli/internal/store"
-	"sync/atomic"
 )
 
 // errorKind classifies a runtime error into a stable, short label for log
@@ -20,11 +21,25 @@ import (
 // the rendered string fallback used when the chain has been flattened
 // (e.g. inside sub-agent JSON results).
 func errorKind(err error, msg string) string {
-	if err != nil && errors.Is(err, agentcore.ErrProviderStreamIdle) {
-		return "stream_idle"
+	if kind := agentcore.ErrorKind(err); kind != "" && kind != "unknown" {
+		return kind
 	}
-	if msg != "" && agentcore.IsStreamIdleMessage(msg) {
-		return "stream_idle"
+	if msg == "" {
+		return ""
+	}
+	if kind := agentcore.ErrorKind(errors.New(msg)); kind != "unknown" {
+		return kind
+	}
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "tool argument validation failed"):
+		return "tool_validation"
+	case strings.Contains(lower, "too many concurrent requests"):
+		return "overloaded"
+	// providerError của litellm gắn loại lỗi có cấu trúc vào cuối văn bản.
+	// Bản thân HTTP/2 INTERNAL_ERROR không có từ khóa để phân loại, giữ dấu network tường minh này là đủ.
+	case strings.Contains(lower, "[network,"):
+		return "network"
 	}
 	return ""
 }
@@ -36,7 +51,7 @@ func nextEventID() string {
 	return fmt.Sprintf("e%d", atomic.AddUint64(&eventIDCounter, 1))
 }
 
-// activeCall ghi lại ID, thời điểm bắt đầu và summary của một lần gọi đang tiến hành (TOOL / DISPATCH).
+// activeCall ghi ID, thời điểm bắt đầu và summary của một lần gọi đang tiến hành.
 // summary được điền lại vào finish Event khi hoàn thành, đảm bảo replay (runtime queue) có thể khôi phục nội dung dòng.
 type activeCall struct {
 	id      string
@@ -45,10 +60,9 @@ type activeCall struct {
 	depth   int
 }
 
-// observer đăng ký luồng sự kiện của coordinator và chiếu sang kênh xuất của Host.
+// observer chiếu lệnh phân công của Engine và tiến độ của Worker vào các kênh xuất của Host.
 // Đây là observer thuần túy, không tham gia bất kỳ quyết định điều khiển nào.
 type observer struct {
-	unsub   func()
 	emitEv  func(Event)
 	emitD   func(string)
 	emitC   func()
@@ -56,22 +70,15 @@ type observer struct {
 	agents  map[string]*agentState
 	agentMu sync.Mutex
 
-	// aborting được Host đặt tại điểm vào Abort()/Close(), xóa tại Start/Resume/Continue.
-	// Khi được đặt, tất cả sự kiện lỗi dẫn xuất từ context-cancel bị ức chế (vừa là mong muốn người dùng,
-	// vừa tránh trùng lặp với sự kiện "người dùng tạm dừng thủ công"). Lỗi thực (không phải cancel) vẫn báo cáo bình thường.
-	aborting atomic.Bool
-
-	streamThinking        bool
-	lastThinkingByAgent   map[string]string          // agent → văn bản thinking tích lũy gần nhất (dùng để trích delta tăng dần)
-	dispatchStarts        map[string]*activeCall     // dispatched agent → lần gọi DISPATCH đang tiến hành
-	currentDispatchTarget string                     // tên subagent đang thực thi (Args có thể rỗng khi handleToolEnd)
-	toolStarts            map[string]*activeCall     // agent → lần gọi TOOL đang tiến hành
-	streamExtractors      map[string]*agentExtractor // agent → bộ trích nội dung tham số JSON lần gọi công cụ hiện tại
-	streamArgPrefixes     map[string]string          // agent/tool → tiền tố luồng tham số, dùng để nhận diện sớm thẻ nhẹ
-	streamArgLabels       map[string]string          // agent/tool → tên hiển thị đã nhận diện sớm từ luồng tham số
-	retryEvents           map[string]string          // retry scope → event ID, cập nhật tại chỗ cùng dòng (2/7)
-	streamHasContent      bool                       // streamRound hiện tại có đã xuất nội dung nào chưa (để xác định có cần ngăn cách đoạn không)
-	streamLastByte        byte                       // byte cuối cùng của lần xuất luồng gần nhất (dùng để bổ sung xuống dòng chính xác)
+	streamThinking      bool
+	lastThinkingByAgent map[string]string          // agent → văn bản thinking tích lũy gần nhất (dùng để trích delta gia tăng)
+	dispatchStarts      map[string]*activeCall     // dispatched agent → lần gọi DISPATCH đang tiến hành
+	modelStarts         map[string]*activeCall     // agent → phản hồi mô hình đang tiến hành
+	toolStarts          map[string]*activeCall     // agent → lần gọi TOOL đang tiến hành
+	streamExtractors    map[string]*agentExtractor // agent → bộ trích nội dung từ tham số JSON của lần gọi công cụ hiện tại
+	retryEvents         map[string]string          // retry scope → event ID, cập nhật tại chỗ trên cùng một dòng (2/7)
+	streamHasContent    bool                       // streamRound hiện tại đã xuất nội dung chưa (để xét có cần ngăn cách đoạn không)
+	streamLastByte      byte                       // byte cuối của lần xuất luồng gần nhất (để bổ sung ngắt dòng chính xác)
 }
 
 // agentExtractor ghi lại tên công cụ và instance bộ trích mà một agent đang trích xuất hiện tại.
@@ -92,8 +99,8 @@ type agentState struct {
 	updated time.Time
 }
 
-func newObserver(coordinator *agentcore.Agent, s *storepkg.Store, emitEv func(Event), emitD func(string), emitC func()) *observer {
-	o := &observer{
+func newObserver(s *storepkg.Store, emitEv func(Event), emitD func(string), emitC func()) *observer {
+	return &observer{
 		emitEv:              emitEv,
 		emitD:               emitD,
 		emitC:               emitC,
@@ -101,14 +108,70 @@ func newObserver(coordinator *agentcore.Agent, s *storepkg.Store, emitEv func(Ev
 		agents:              make(map[string]*agentState),
 		lastThinkingByAgent: make(map[string]string),
 		dispatchStarts:      make(map[string]*activeCall),
+		modelStarts:         make(map[string]*activeCall),
 		toolStarts:          make(map[string]*activeCall),
 		streamExtractors:    make(map[string]*agentExtractor),
-		streamArgPrefixes:   make(map[string]string),
-		streamArgLabels:     make(map[string]string),
 		retryEvents:         make(map[string]string),
 	}
-	o.unsub = coordinator.Subscribe(o.handle)
-	return o
+}
+
+// ── Lối vào do Engine dẫn trực tiếp ──
+//
+// Engine chạy thẳng Worker, nguồn sự kiện chia làm hai đường:
+//  1. dispatchStart/dispatchFinish — Engine gọi thẳng ở ranh giới phân công (dòng DISPATCH)
+//  2. workerProgress — chuyển tiếp tiến độ của Worker (ToolProgress trong ctx),
+//     do handleToolUpdate xử lý thống nhất TOOL/chính văn streaming/thinking/retry/context
+//     (dòng TOOL/chính văn streaming/thinking/retry/context).
+
+// dispatchStart ghi nhận một lượt phân công Worker bắt đầu và phát dòng DISPATCH.
+func (o *observer) dispatchStart(agent, task, reason string) {
+	summary := dispatchSummary(agent, task)
+	o.updateAgent(agent, func(a *agentState) {
+		a.state = "working"
+		a.tool = ""
+		a.summary = fmt.Sprintf("engine → %s", summary)
+	})
+	id := nextEventID()
+	o.dispatchStarts[agent] = &activeCall{id: id, start: time.Now(), summary: summary}
+	o.emitAndLog(Event{
+		ID:       id,
+		Time:     time.Now(),
+		Category: "DISPATCH",
+		Agent:    agent,
+		Summary:  summary,
+		Detail:   dispatchDetail(task, reason),
+		Level:    "info",
+	})
+}
+
+// dispatchFinish đưa dòng DISPATCH về trạng thái hoàn thành và đặt lại trạng thái Worker;
+// dọn các dòng MODEL / TOOL chưa kết thúc dưới tên Worker đó.
+func (o *observer) dispatchFinish(agent string, runErr error) {
+	o.updateAgent(agent, func(a *agentState) {
+		a.state = "idle"
+		a.tool = ""
+	})
+	delete(o.lastThinkingByAgent, agent)
+	if call, ok := o.modelStarts[agent]; ok {
+		delete(o.modelStarts, agent)
+		o.emitCallFinish(call, "MODEL", agent, runErr)
+	}
+	if call, ok := o.toolStarts[agent]; ok {
+		delete(o.toolStarts, agent)
+		delete(o.streamExtractors, agent)
+		o.emitCallFinish(call, "TOOL", agent, runErr)
+	}
+	if call, ok := o.dispatchStarts[agent]; ok {
+		delete(o.dispatchStarts, agent)
+		o.emitCallFinish(call, "DISPATCH", agent, runErr)
+	}
+	o.streamClear()
+}
+
+// workerProgress khớp chuyển tiếp tiến độ của Worker vào luồng xử lý ToolExecUpdate sẵn có.
+func (o *observer) workerProgress(p agentcore.ProgressPayload) {
+	payload := p
+	o.handleToolUpdate(agentcore.Event{Type: agentcore.EventToolExecUpdate, Progress: &payload})
 }
 
 func (o *observer) finalize() {
@@ -120,13 +183,9 @@ func (o *observer) finalize() {
 	}
 }
 
-// setAborting được Host gọi tại các điểm chuyển vòng đời như Abort/Close/Start, điều khiển
-// việc các sự kiện dẫn xuất kiểu "context canceled" có cần ức chế không (tránh trùng lặp với "người dùng tạm dừng thủ công").
-func (o *observer) setAborting(v bool) { o.aborting.Store(v) }
-
 func (o *observer) retryEventID(scope string, attempt int) string {
 	if strings.TrimSpace(scope) == "" {
-		scope = "coordinator"
+		scope = "engine"
 	}
 	if o.retryEvents == nil {
 		o.retryEvents = make(map[string]string)
@@ -149,18 +208,21 @@ func (o *observer) persistEvent(ev Event) {
 		return
 	}
 	priority := domain.RuntimePriorityBackground
-	switch ev.Category {
-	case "SYSTEM", "ERROR":
+	switch {
+	case ev.Level == "error":
+		priority = domain.RuntimePriorityControl
+	case ev.Category == "SYSTEM" || ev.Category == "ERROR":
 		priority = domain.RuntimePriorityControl
 	}
-	_, _ = o.store.Runtime.AppendQueue(domain.RuntimeQueueItem{
+	if _, err := o.store.Runtime.AppendQueue(domain.RuntimeQueueItem{
 		Time:     ev.Time,
-		Kind:     domain.RuntimeQueueUIEvent,
 		Priority: priority,
 		Category: ev.Category,
 		Summary:  ev.Summary,
 		Payload:  ev,
-	})
+	}); err != nil {
+		slog.Warn("Lưu sự kiện runtime thất bại", "module", "observer", "category", ev.Category, "err", err)
+	}
 }
 
 func (o *observer) updateAgent(name string, fn func(*agentState)) {
@@ -194,11 +256,4 @@ func (o *observer) agentSnapshots() []AgentSnapshot {
 		})
 	}
 	return snaps
-}
-
-func agentFromEvent(ev agentcore.Event) string {
-	if ev.Progress != nil && ev.Progress.Agent != "" {
-		return ev.Progress.Agent
-	}
-	return "coordinator"
 }
